@@ -4,7 +4,7 @@ use std::io::Seek;
 
 const MAX_BLOCK:usize=0xFF_FFFF;
 
-pub(super) fn desired(original:&Header,gain:f64,bits:u32)->Result<Vec<(u8,Vec<u8>)>>{
+pub(super) fn desired(original:&Header,gain:f64,bits:u32,frames:u64)->Result<Vec<(u8,Vec<u8>)>>{
     let mut blocks=Vec::new();
     let mut has_comments=false;
     for (kind,data) in &original.metadata[1..] {
@@ -12,13 +12,13 @@ pub(super) fn desired(original:&Header,gain:f64,bits:u32)->Result<Vec<(u8,Vec<u8
             0|3=>{}, // STREAMINFO is regenerated; old seek offsets are invalid.
             4=>{
                 if has_comments{return Err(fail("Multiple comment blocks"))}
-                blocks.push((4,comments(Some(data),gain,bits)?));
+                blocks.push((4,long_stream::output_comments(Some(data),gain,bits,frames)?));
                 has_comments=true;
             }
             _=>blocks.push((*kind,data.clone())),
         }
     }
-    if !has_comments {blocks.push((4,comments(None,gain,bits)?));}
+    if !has_comments {blocks.push((4,long_stream::output_comments(None,gain,bits,frames)?));}
     Ok(blocks)
 }
 

@@ -265,6 +265,11 @@ fn decode_range_progress<'a>(path:&Path,h:&Header,start:u64,end:u64,mode:RangeMo
         if flac::FLAC__stream_decoder_process_until_end_of_metadata(decoder.0)==0 {
             return Err(fail("Could not read FLAC range metadata"));
         }
+        // The on-disk count may be truncated to 36 bits or zero.
+        // Set only the decoder's in-memory 64-bit seek hint.
+        if long_stream::rf_bitreduce_set_total_samples(decoder.0,h.samples)==0{
+            return Err(fail("Could not set full FLAC sample count for seeking"));
+        }
         if start!=0 && flac::FLAC__stream_decoder_seek_absolute(decoder.0,start)==0 {
             return Err(fail(&format!("FLAC seek failed at sample {start}")));
         }

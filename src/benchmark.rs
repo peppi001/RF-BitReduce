@@ -297,7 +297,7 @@ pub(super) fn run(mut args: impl Iterator<Item=std::ffi::OsString>) -> Result<()
         || !headroom.is_finite() || headroom <= 0.0 || headroom > 1.0 {
         return Err(fail("Invalid benchmark settings"));
     }
-    let h = header(&input)?;
+    let h = long_stream::resolved_header(&input)?;
     let (pcm,gain) = load_pcm(&input,&h,samples,bits,headroom)?;
     let frames = pcm.len() as u64 / h.channels as u64;
     // Reserve enough for uncompressed 16-bit data plus generous frame overhead.

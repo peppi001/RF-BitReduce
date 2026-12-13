@@ -154,6 +154,7 @@ use libflac_sys as flac;
 mod benchmark;
 mod parallel;
 mod metadata;
+mod long_stream;
 
 fn path_cstr(path: &Path) -> Result<CString> {
     #[cfg(unix)]
@@ -180,7 +181,7 @@ struct DecodeContext<F> {
 }
 unsafe extern "C" fn decoder_write<F: FnMut(&[i32], u32) -> Result<()>>(
     decoder: *const flac::FLAC__StreamDecoder,
-    _frame: *const flac::FLAC__Frame,
+    frame: *const flac::FLAC__Frame,
     buffer: *const *const i32,
     data: *mut c_void,
 ) -> flac::FLAC__StreamDecoderWriteStatus {
@@ -188,7 +189,9 @@ unsafe extern "C" fn decoder_write<F: FnMut(&[i32], u32) -> Result<()>>(
     let channels = flac::FLAC__stream_decoder_get_channels(decoder);
     let bits = flac::FLAC__stream_decoder_get_bits_per_sample(decoder);
     let frames = flac::FLAC__stream_decoder_get_blocksize(decoder);
-    if channels != ctx.channels || bits != 16 || frames == 0 {
+    if channels != ctx.channels || bits != 16 || frames == 0
+        || (*frame).header.number_type!=flac::FLAC__FRAME_NUMBER_TYPE_SAMPLE_NUMBER
+        || (*frame).header.number.sample_number!=ctx.count/u64::from(ctx.channels) {
         ctx.error = Some("Unexpected FLAC frame format".into());
         return flac::FLAC__STREAM_DECODER_WRITE_STATUS_ABORT;
     }
@@ -439,7 +442,7 @@ fn run_args(mut args:impl Iterator<Item=std::ffi::OsString>)->Result<()>{
     let verify_threads=verify_threads.unwrap_or_else(||available_threads().saturating_sub(hash_threads+1).clamp(1,64));
     if !(1..=64).contains(&verify_threads){return Err(fail("Verify threads must be auto or an integer from 1 to 64"))}
     if output.exists(){return Err(fail("Output already exists"))}
-    let h=header(&input)?;
+    let h=long_stream::resolved_header(&input)?;
     let pool=hash_pool(hash_threads)?;
     eprintln!("BLAKE3 hash workers: {hash_threads}");
     if h.bits!=16{return Err(fail("Only 16-bit native FLAC input is supported in this release"))}
@@ -468,7 +471,7 @@ fn run_args(mut args:impl Iterator<Item=std::ffi::OsString>)->Result<()>{
     let parent=output.parent().filter(|p|!p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let dir=parent.join(format!(".rf-bitreduce-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos()));
     fs::create_dir(&dir)?;let temp=Temp(dir);let final_path=temp.0.join("encoded.flac");
-    let desired_metadata=metadata::desired(&h,gain,bits)?;
+    let desired_metadata=metadata::desired(&h,gain,bits,count/h.channels as u64)?;
     let mut reservation=metadata::Reservation::new(&desired_metadata)?;
     eprintln!("FLAC compression level: 8; encoder threads: {threads}");
     let mut encode_progress=Progress::with_rate("[2/4] Quantizing and encoding", "S", Some(count/h.channels as u64),rf_rate);
@@ -544,7 +547,10 @@ fn run_args(mut args:impl Iterator<Item=std::ffi::OsString>)->Result<()>{
         receive_wait.as_secs_f64(),encoder_time.as_secs_f64());
     drop(reservation);
     metadata::rewrite(&final_path,&h,&desired_metadata,count/h.channels as u64)?;
-    let output_header=header(&final_path)?;
+    let mut output_header=header(&final_path)?;
+    // STREAMINFO is zero for an oversized count; we know the exact count
+    // from the input pass. Verify the entire output against that count.
+    output_header.samples=count/h.channels as u64;
     eprintln!("Verification decoder workers: {} (requested {verify_threads})",parallel::worker_count(&output_header,verify_threads));
     let mut verify_progress=Progress::with_rate("[4/4] Verifying output", "S", Some(count/h.channels as u64),rf_rate);
     let mut actual_hash=blake3::Hasher::new();
