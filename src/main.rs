@@ -125,6 +125,7 @@ struct DecodeContext<F> {
     count: u64,
     error: Option<String>,
     channels: u32,
+    interleaved: Vec<i32>,
 }
 unsafe extern "C" fn decoder_write<F: FnMut(&[i32], u32) -> Result<()>>(
     decoder: *const flac::FLAC__StreamDecoder,
@@ -142,12 +143,19 @@ unsafe extern "C" fn decoder_write<F: FnMut(&[i32], u32) -> Result<()>>(
     }
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let planes = std::slice::from_raw_parts(buffer, channels as usize);
-        let mut interleaved = Vec::with_capacity(frames as usize * channels as usize);
-        for i in 0..frames as usize {
-            for &plane in planes { interleaved.push(*plane.add(i)); }
+        // Mono RF is already contiguous: do not allocate or copy each FLAC frame.
+        if channels == 1 {
+            let pcm = std::slice::from_raw_parts(planes[0], frames as usize);
+            (ctx.callback)(pcm, frames)?;
+        } else {
+            ctx.interleaved.clear();
+            ctx.interleaved.reserve(frames as usize * channels as usize);
+            for i in 0..frames as usize {
+                for &plane in planes { ctx.interleaved.push(*plane.add(i)); }
+            }
+            (ctx.callback)(&ctx.interleaved, frames)?;
         }
-        (ctx.callback)(&interleaved, frames)?;
-        ctx.count += interleaved.len() as u64;
+        ctx.count += frames as u64 * channels as u64;
         Ok::<(), Box<dyn std::error::Error>>(())
     }));
     match result {
@@ -166,7 +174,7 @@ unsafe extern "C" fn decoder_error<F>(
 }
 fn decode<F: FnMut(&[i32], u32) -> Result<()>>(input: &Path, channels:u32, callback:F) -> Result<u64> {
     let name = path_cstr(input)?;
-    let mut ctx = DecodeContext { callback, count:0, error:None, channels };
+    let mut ctx = DecodeContext { callback, count:0, error:None, channels, interleaved:Vec::new() };
     unsafe {
         let decoder=Decoder(flac::FLAC__stream_decoder_new());
         if decoder.0.is_null() { return Err(fail("Could not allocate FLAC decoder")); }
@@ -192,7 +200,9 @@ impl Encoder {
         unsafe {
             let e=Self(flac::FLAC__stream_encoder_new());
             if e.0.is_null(){return Err(fail("Could not allocate FLAC encoder"))}
-            if flac::FLAC__stream_encoder_set_verify(e.0,1)==0
+            // The final independent PCM hash check replaces synchronous encoder verification.
+            // libFLAC's verify mode decodes frames on the submitting thread and moves a FIFO.
+            if flac::FLAC__stream_encoder_set_verify(e.0,0)==0
                 || flac::FLAC__stream_encoder_set_compression_level(e.0,8)==0
                 || flac::FLAC__stream_encoder_set_channels(e.0,channels)==0
                 || flac::FLAC__stream_encoder_set_bits_per_sample(e.0,16)==0
@@ -232,6 +242,20 @@ fn quantize(x:i16,gain:f64,bits:u32)->i16{
     let lo=-(1i32<<(bits-1)); let hi=-lo-1;
     (( (x as f64*gain/step).round().clamp(lo as f64,hi as f64) as i32)*(step as i32)) as i16
 }
+// i32 has no padding; every byte of this initialized slice is valid.
+// Native byte order is intentional: both hashes are computed in the same process.
+// Chunk boundaries are immaterial to BLAKE3.
+fn hash_pcm(hash: &mut blake3::Hasher, pcm: &[i32]) {
+    let bytes = unsafe {
+        std::slice::from_raw_parts(pcm.as_ptr().cast::<u8>(), std::mem::size_of_val(pcm))
+    };
+    hash.update(bytes);
+}
+
+fn quantization_table(gain:f64,bits:u32)->Vec<i32>{
+    (0..=u16::MAX).map(|x|quantize(x as i16,gain,bits) as i32).collect()
+}
+
 fn block(w:&mut impl Write,kind:u8,data:&[u8],last:bool)->Result<()>{
     let n=data.len(); if n>0xffffff{return Err(fail("Metadata block too large"))}
     w.write_all(&[kind|if last{128}else{0},(n>>16) as u8,(n>>8) as u8,n as u8])?;
@@ -323,26 +347,47 @@ fn run_args(mut args:impl Iterator<Item=std::ffi::OsString>)->Result<()>{
     eprintln!("FLAC compression level: 8; encoder threads: {threads}");
     let mut encode_progress=Progress::new("[2/4] Quantizing and encoding", "S", Some(count/h.channels as u64));
     let mut encoder=Encoder::new(&encoded,h.rate,h.channels,count/h.channels as u64,threads)?;
+    let table=quantization_table(gain,bits);
     let mut quantized=Vec::new();
+    let mut expected_hash=blake3::Hasher::new();
+    let started=Instant::now();
+    let mut prepare_time=Duration::ZERO;
+    let mut encoder_time=Duration::ZERO;
     let processed=decode(&input,h.channels,|pcm,frames|{
+        let t=Instant::now();
         quantized.clear();
-        quantized.extend(pcm.iter().map(|&x|quantize(x as i16,gain,bits) as i32));
+        quantized.extend(pcm.iter().map(|&x|table[x as u16 as usize]));
+        hash_pcm(&mut expected_hash,&quantized);
+        prepare_time+=t.elapsed();
+        let t=Instant::now();
         encoder.write(&quantized,frames)?;
+        encoder_time+=t.elapsed();
         encode_progress.advance(frames as u64);
         Ok(())
     })?;
     if processed!=count{return Err(fail("Input sample count changed"))}
+    let t=Instant::now();
     encoder.finish()?;
+    encoder_time+=t.elapsed();
+    let total_time=started.elapsed();
     encode_progress.finish();
+    eprintln!("Encoding timing: input/decode/other {:.2}s | quantize+hash {:.2}s | encoder (including waits) {:.2}s",
+        total_time.saturating_sub(prepare_time+encoder_time).as_secs_f64(),
+        prepare_time.as_secs_f64(),encoder_time.as_secs_f64());
+    let expected_hash=expected_hash.finalize();
     merge_metadata(&encoded,&final_path,&h,gain,bits)?;
     let mut verify_progress=Progress::new("[4/4] Verifying output", "S", Some(count/h.channels as u64));
+    let mut actual_hash=blake3::Hasher::new();
     let verified=decode(&final_path,h.channels,|pcm,frames|{
         let mask=(1i32<<(16-bits))-1;
         if pcm.iter().any(|&x|x&mask!=0){return Err(fail("Invalid output quantization"))}
+        hash_pcm(&mut actual_hash,pcm);
         verify_progress.advance(frames as u64);
         Ok(())
     })?;
     if verified!=count{return Err(fail("Output sample count mismatch"))}
+    if actual_hash.finalize()!=expected_hash{return Err(fail("Output PCM hash mismatch"))}
+    eprintln!("Verified quantized PCM: BLAKE3 {}",expected_hash.to_hex());
     fs::hard_link(&final_path,&output)?;
     verify_progress.finish();
     let before=fs::metadata(&input)?.len();let after=fs::metadata(&output)?.len();
@@ -435,6 +480,28 @@ mod tests{
     fn progress_clock() {
         assert_eq!(clock(3661.0), "01:01:01");
         assert_eq!(clock(f64::NAN), "--:--:--");
+    }
+    #[test]
+    fn lookup_matches_original_quantizer() {
+        for (gain,bits) in [(2.227895981,6),(0.95,7),(2.5,8)] {
+            let table=quantization_table(gain,bits);
+            for x in i16::MIN..=i16::MAX {
+                assert_eq!(table[x as u16 as usize],quantize(x,gain,bits) as i32);
+            }
+        }
+    }
+    #[test]
+    fn pcm_hash_is_chunk_independent_and_detects_changes() {
+        let pcm=[-32768,0,1024,31744];
+        let mut whole=blake3::Hasher::new();
+        hash_pcm(&mut whole,&pcm);
+        let mut chunks=blake3::Hasher::new();
+        hash_pcm(&mut chunks,&pcm[..1]);
+        hash_pcm(&mut chunks,&pcm[1..]);
+        assert_eq!(whole.finalize(),chunks.finalize());
+        let mut changed=blake3::Hasher::new();
+        hash_pcm(&mut changed,&[-32768,0,2048,31744]);
+        assert_ne!(whole.finalize(),changed.finalize());
     }
     #[test]fn levels(){for x in i16::MIN..=i16::MAX{assert_eq!(quantize(x,1.0,6)%1024,0);}}
     #[test]fn endpoints(){assert_eq!(quantize(-32768,1.0,6),-32768);assert_eq!(quantize(32767,1.0,6),31744);}

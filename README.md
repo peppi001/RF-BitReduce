@@ -10,7 +10,7 @@ rf-bitreduce input.flac output.flac --bits 6 --headroom 0.95
 
 Two passes: scan full-file peaks, then apply one constant gain and round to the selected number of effective bits, without dither. No resampling. The original file is never overwritten. The output remains 16-bit FLAC with unused low bits zero. Gain and quantizer settings are recorded as tags. Quantization is irreversible. Keep original captures until quality is validated. Existing seek offsets are discarded; STREAMINFO and MD5 are regenerated. Other metadata is copied, including RF sample-rate tags. Requires a filesystem supporting hard links for safe no-overwrite publication.
 
-FLAC encoding uses level 8 with verification. Input and final output are decoded and checked for FLAC errors, MD5 (where present), sample count and output quantization.
+FLAC encoding uses level 8. The complete decoded output is independently verified against a BLAKE3 hash of the quantized input PCM. Input and final output are decoded and checked for FLAC errors, MD5 (where present), sample count and output quantization.
 
 Build from source: Rust, Cargo, CMake and a C compiler are needed **only for compilation**. Run `cargo test` and `cargo build --release`. Windows and Debian binaries are available through Actions artifacts after successful CI.
 
@@ -40,3 +40,7 @@ git -C vendor/flac checkout 59fa3402cb19b6b7c85b916f138cfb03c7b27504
 ```
 
 GitHub Actions fetches this exact revision automatically on both platforms. No external executable or codec DLL is required at runtime. CI checks that 1-thread and 4-thread encoding produce identical decoded PCM.
+
+### Encoder performance (0.1.6)
+
+libFLAC's synchronous verify mode is disabled: it decodes each compressed frame on the submitting thread and shifts a potentially large verification FIFO. Instead, the program hashes the exact quantized PCM as it feeds the encoder, then hashes the complete decoded output and rejects any mismatch before publishing. FLAC MD5 verification and sample-count checks remain enabled. Mono input is passed directly from the decoder without per-frame allocation or copying; multichannel interleaving reuses its buffer. A 65,536-entry lookup table reproduces the previous quantizer exactly. Stage 2 now reports input/decode/other time, quantization plus hash time, and encoder call time (including waits). No new runtime dependency or external executable is required.
