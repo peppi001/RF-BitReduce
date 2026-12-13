@@ -6,16 +6,16 @@ on:
         description: Successful Build workflow run ID on main
         required: true
         type: string
-  push:
+  workflow_run:
+    workflows: [Build]
     branches: [main]
-    paths:
-      - '.github/workflows/release.yml'
+    types: [completed]
 permissions:
   contents: write
   actions: read
 jobs:
   publish:
-    if: github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || startsWith(github.event.head_commit.message, 'Publish release from build '))
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && startsWith(github.event.workflow_run.head_commit.message, 'Publish release:')))
     runs-on: ubuntu-latest
     concurrency:
       group: publish-release
@@ -24,7 +24,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
       REQUESTED_RUN: ${{ inputs.build_run_id }}
-      PUSH_MESSAGE: ${{ github.event.head_commit.message }}
+      COMPLETED_RUN: ${{ github.event.workflow_run.id }}
     steps:
       - name: Validate build and package release assets
         id: package
@@ -33,29 +33,46 @@ jobs:
           set -euo pipefail
           run="$REQUESTED_RUN"
           if [[ -z "$run" ]]; then
-            run="$(printf '%s\n' "$PUSH_MESSAGE" | head -n 1 | sed -nE 's/^Publish release from build ([0-9]+)$/\1/p')"
+            run="$COMPLETED_RUN"
           fi
           [[ "$run" =~ ^[0-9]+$ ]]
           info="$(gh api "repos/$GH_REPO/actions/runs/$run")"
-          jq -e --arg repo "$GH_REPO" '
+          echo "Validating build run $run"
+          jq '{name,head_branch,status,conclusion,head_sha}' <<< "$info"
+          jq -e '
             .name == "Build" and .head_branch == "main" and
-            .status == "completed" and .conclusion == "success" and
-            .head_repository.full_name == $repo
+            .status == "completed" and .conclusion == "success"
           ' <<< "$info" >/dev/null
           sha="$(jq -r '.head_sha' <<< "$info")"
           [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
-          version="$(gh api "repos/$GH_REPO/contents/Cargo.toml?ref=$sha" --jq .content | base64 -d | sed -nE 's/^version = "([0-9]+\.[0-9]+\.[0-9]+)"$/\1/p')"
+          version="$(gh api "repos/$GH_REPO/contents/Cargo.toml?ref=$sha" --jq .content | base64 -d | sed -nE 's/^version = "([0-9]+\.[0-9]+\.[0-9]+)"\r?$/\1/p')"
+          echo "Build commit: $sha; package version: $version"
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           tag="v$version"
           if gh release view "$tag" >/dev/null 2>&1; then
             echo "Release $tag already exists; refusing to overwrite it." >&2
             exit 1
           fi
-          mkdir -p assets debian windows
-          gh run download "$run" --name RF-BitReduce-debian12-x86_64 --dir debian
-          gh run download "$run" --name RF-BitReduce-windows-x86_64 --dir windows
-          for file in debian/rf-bitreduce debian/README.md debian/THIRD_PARTY_NOTICES.md windows/rf-bitreduce.exe windows/README.md windows/THIRD_PARTY_NOTICES.md; do
-            test -s "$file"
+          mkdir -p assets debian windows downloaded/debian downloaded/windows
+          gh run download "$run" --name RF-BitReduce-debian12-x86_64 --dir downloaded/debian
+          gh run download "$run" --name RF-BitReduce-windows-x86_64 --dir downloaded/windows
+          find downloaded -type f -print
+          copy_unique() {
+            local platform="$1" name="$2"
+            local -a matches
+            mapfile -d '' -t matches < <(find "downloaded/$platform" -type f -name "$name" -print0)
+            if [[ "${#matches[@]}" != 1 ]]; then
+              echo "Expected exactly one $name in $platform artifact" >&2
+              return 1
+            fi
+            test -s "${matches[0]}"
+            cp "${matches[0]}" "$platform/$name"
+          }
+          copy_unique debian rf-bitreduce
+          copy_unique windows rf-bitreduce.exe
+          for platform in debian windows; do
+            copy_unique "$platform" README.md
+            copy_unique "$platform" THIRD_PARTY_NOTICES.md
           done
           chmod +x debian/rf-bitreduce
           (cd debian && zip "../assets/RF-BitReduce-$tag-debian12-x86_64.zip" rf-bitreduce README.md THIRD_PARTY_NOTICES.md)

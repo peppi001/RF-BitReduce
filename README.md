@@ -6,12 +6,14 @@ A standalone, multithreaded command-line tool for reducing the effective bit dep
 
 ## Download
 
-Download the ZIP artifact from a successful [GitHub Actions build](https://github.com/peppi001/RF-BitReduce/actions):
+Download the ZIP package from the [latest GitHub release](https://github.com/peppi001/RF-BitReduce/releases/latest) ([all releases](https://github.com/peppi001/RF-BitReduce/releases)).
 
-| Platform | Artifact | Executable |
+| Platform | Release asset | Executable |
 | --- | --- | --- |
-| Windows x86-64 | `RF-BitReduce-windows-x86_64` | `rf-bitreduce.exe` |
-| Debian 12 x86-64 | `RF-BitReduce-debian12-x86_64` | `rf-bitreduce` |
+| Windows x86-64 | `RF-BitReduce-v*-windows-x86_64.zip` | `rf-bitreduce.exe` |
+| Debian 12 x86-64 | `RF-BitReduce-v*-debian12-x86_64.zip` | `rf-bitreduce` |
+
+Each release also includes `SHA256SUMS.txt` for verifying the downloaded ZIP packages.
 
 Extract the ZIP. On Linux, make the binary executable if necessary:
 
