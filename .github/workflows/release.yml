@@ -1,0 +1,85 @@
+name: Publish release
+on:
+  workflow_dispatch:
+    inputs:
+      build_run_id:
+        description: Successful Build workflow run ID on main
+        required: true
+        type: string
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/release.yml'
+permissions:
+  contents: write
+  actions: read
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || startsWith(github.event.head_commit.message, 'Publish release from build '))
+    runs-on: ubuntu-latest
+    concurrency:
+      group: publish-release
+      cancel-in-progress: false
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      REQUESTED_RUN: ${{ inputs.build_run_id }}
+      PUSH_MESSAGE: ${{ github.event.head_commit.message }}
+    steps:
+      - name: Validate build and package release assets
+        id: package
+        shell: bash
+        run: |
+          set -euo pipefail
+          run="$REQUESTED_RUN"
+          if [[ -z "$run" ]]; then
+            run="$(printf '%s\n' "$PUSH_MESSAGE" | head -n 1 | sed -nE 's/^Publish release from build ([0-9]+)$/\1/p')"
+          fi
+          [[ "$run" =~ ^[0-9]+$ ]]
+          info="$(gh api "repos/$GH_REPO/actions/runs/$run")"
+          jq -e --arg repo "$GH_REPO" '
+            .name == "Build" and .head_branch == "main" and
+            .status == "completed" and .conclusion == "success" and
+            .head_repository.full_name == $repo
+          ' <<< "$info" >/dev/null
+          sha="$(jq -r '.head_sha' <<< "$info")"
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+          version="$(gh api "repos/$GH_REPO/contents/Cargo.toml?ref=$sha" --jq .content | base64 -d | sed -nE 's/^version = "([0-9]+\.[0-9]+\.[0-9]+)"$/\1/p')"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          tag="v$version"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Release $tag already exists; refusing to overwrite it." >&2
+            exit 1
+          fi
+          mkdir -p assets debian windows
+          gh run download "$run" --name RF-BitReduce-debian12-x86_64 --dir debian
+          gh run download "$run" --name RF-BitReduce-windows-x86_64 --dir windows
+          for file in debian/rf-bitreduce debian/README.md debian/THIRD_PARTY_NOTICES.md windows/rf-bitreduce.exe windows/README.md windows/THIRD_PARTY_NOTICES.md; do
+            test -s "$file"
+          done
+          chmod +x debian/rf-bitreduce
+          (cd debian && zip "../assets/RF-BitReduce-$tag-debian12-x86_64.zip" rf-bitreduce README.md THIRD_PARTY_NOTICES.md)
+          (cd windows && zip "../assets/RF-BitReduce-$tag-windows-x86_64.zip" rf-bitreduce.exe README.md THIRD_PARTY_NOTICES.md)
+          (cd assets && sha256sum ./*.zip > SHA256SUMS.txt)
+          printf 'tag=%s\nsha=%s\nrun=%s\n' "$tag" "$sha" "$run" >> "$GITHUB_OUTPUT"
+      - name: Publish GitHub release
+        env:
+          TAG: ${{ steps.package.outputs.tag }}
+          TARGET_SHA: ${{ steps.package.outputs.sha }}
+          BUILD_RUN: ${{ steps.package.outputs.run }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > notes.md <<'EOF'
+          Standalone RF bit-depth reduction for native 16-bit FLAC.
+
+          - Windows x86-64 and Debian 12 x86-64 portable binaries.
+          - Multithreaded peak scanning, encoding and output verification.
+          - RF metadata and long recording support.
+          - Concise progress output; use --verbose for detailed diagnostics.
+          - Full PCM integrity verification of the quantized result.
+
+          Bit-depth reduction is irreversible. Retain original RF captures for lossless archival.
+          EOF
+          printf '\nBuilt and tested in [Build workflow run %s](https://github.com/%s/actions/runs/%s).\n' "$BUILD_RUN" "$GH_REPO" "$BUILD_RUN" >> notes.md
+          gh release create "$TAG" assets/*.zip assets/SHA256SUMS.txt --target "$TARGET_SHA" --title "RF-BitReduce $TAG" --notes-file notes.md --latest
