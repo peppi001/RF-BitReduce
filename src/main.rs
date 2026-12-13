@@ -104,6 +104,8 @@ fn header(path:&Path)->Result<Header>{
 }
 use libflac_sys as flac;
 mod benchmark;
+mod parallel;
+mod metadata;
 
 fn path_cstr(path: &Path) -> Result<CString> {
     #[cfg(unix)]
@@ -243,6 +245,16 @@ impl Encoder {
             Ok(e)
         }
     }
+    fn new_padded(path:&Path, rate:u32, channels:u32, frames:u64, threads:u32, padding:&mut metadata::Reservation)->Result<Self> {
+        let name=path_cstr(path)?;
+        let e=Self::configured(rate,channels,frames,threads)?;
+        padding.attach(&e)?;
+        unsafe {
+            let status=flac::FLAC__stream_encoder_init_file(e.0,name.as_ptr(),None,std::ptr::null_mut());
+            if status!=flac::FLAC__STREAM_ENCODER_INIT_STATUS_OK{return Err(fail(&format!("FLAC encoder initialization failed: {status:?}")))}
+        }
+        Ok(e)
+    }
     fn write(&mut self, pcm:&[i32], frames:u32)->Result<()> {
         let ok=unsafe{
             if pcm.len()==frames as usize {
@@ -296,6 +308,7 @@ fn comments(data:Option<&[u8]>,gain:f64,bits:u32)->Result<Vec<u8>>{
     tags.push(b"RF_QUANTIZATION_METHOD=optimized_round_no_dither".to_vec());
     let mut out=Vec::new();append(&mut out,&vendor);out.extend_from_slice(&(tags.len() as u32).to_le_bytes());for t in tags{append(&mut out,&t);}Ok(out)
 }
+#[cfg(test)]
 fn merge_metadata(encoded:&Path,output:&Path,original:&Header,gain:f64,bits:u32)->Result<()>{
     let new=header(encoded)?;
     if (new.rate,new.channels,new.bits,new.samples)!=(original.rate,original.channels,original.bits,original.samples) && !(original.samples==0 && (new.rate,new.channels,new.bits)==(original.rate,original.channels,original.bits)){return Err(fail("Output STREAMINFO mismatch"))}
@@ -335,28 +348,32 @@ fn run()->Result<()>{
     run_args(env::args_os().skip(1))
 }
 fn auto_threads()->u32 {
-    std::thread::available_parallelism().map(|n|n.get().min(64) as u32).unwrap_or(1)
+    std::thread::available_parallelism().map(|n|n.get().min(8) as u32).unwrap_or(1)
 }
 fn run_args(mut args:impl Iterator<Item=std::ffi::OsString>)->Result<()>{
     let input=match args.next(){
         Some(a) if a=="--benchmark" || a=="benchmark"=>return benchmark::run(args),
         Some(a) if a!="--help" && a!="-h"=>PathBuf::from(a),
-        _=>{println!("Usage: rf-bitreduce INPUT.flac OUTPUT.flac [--bits 6] [--headroom 0.95] [--threads auto|1..64]\n       rf-bitreduce --benchmark INPUT.flac [--samples 100000000] [--runs 3] [--threads 1,2,4,8,10,16,20] [--bits 6] [--headroom 0.95]");return Ok(())}
+        _=>{println!("Usage: rf-bitreduce INPUT.flac OUTPUT.flac [--bits 6] [--headroom 0.95] [--threads auto|1..64] [--decode-threads auto|1..16]\n       rf-bitreduce --benchmark INPUT.flac [--samples 100000000] [--runs 3] [--threads 1,2,4,8,10,16,20] [--bits 6] [--headroom 0.95]");return Ok(())}
     };
     let output=PathBuf::from(args.next().ok_or_else(||fail("Missing output path"))?);
     let mut bits=6u32;let mut headroom=0.95f64;
     let mut threads=auto_threads();
-    while let Some(a)=args.next(){let v=args.next().ok_or_else(||fail("Missing option value"))?;let v=v.to_str().ok_or_else(||fail("Invalid option value"))?;match a.to_str(){Some("--bits")=>bits=v.parse()?,Some("--headroom")=>headroom=v.parse()?,Some("--threads")=>threads=if v=="auto"{auto_threads()}else{v.parse()?},_=>return Err(fail("Unknown option"))}}
+    let mut decode_threads=auto_threads();
+    while let Some(a)=args.next(){let v=args.next().ok_or_else(||fail("Missing option value"))?;let v=v.to_str().ok_or_else(||fail("Invalid option value"))?;match a.to_str(){Some("--bits")=>bits=v.parse()?,Some("--headroom")=>headroom=v.parse()?,Some("--threads")=>threads=if v=="auto"{auto_threads()}else{v.parse()?},Some("--decode-threads")=>decode_threads=if v=="auto"{auto_threads()}else{v.parse()?},_=>return Err(fail("Unknown option"))}}
     if !(2..=15).contains(&bits)|| !headroom.is_finite()||headroom<=0.0||headroom>1.0{return Err(fail("Invalid bits or headroom"))}
     if !(1..=64).contains(&threads){return Err(fail("Threads must be auto or an integer from 1 to 64"))}
+    if !(1..=16).contains(&decode_threads){return Err(fail("Decode threads must be auto or an integer from 1 to 16"))}
     if output.exists(){return Err(fail("Output already exists"))}
     let h=header(&input)?;
     if h.bits!=16{return Err(fail("Only 16-bit native FLAC input is supported in this release"))}
     // Validate comments before any expensive processing.
     comments(h.metadata.iter().find(|b|b.0==4).map(|b|b.1.as_slice()),1.0,bits)?;
+    let actual_decode_threads=parallel::worker_count(&h,decode_threads);
+    eprintln!("Decoder workers: {actual_decode_threads} (requested {decode_threads})");
     let mut scan=Progress::new("[1/4] Scanning peaks", "S", Some(h.samples));
     let mut min=0i16;let mut max=0i16;
-    let count=decode(&input,h.channels,|pcm,frames|{
+    let count=parallel::decode_ordered(&input,&h,decode_threads,|pcm,frames|{
         for &x in pcm {let x=x as i16;min=min.min(x);max=max.max(x);}
         scan.advance(frames as u64);
         Ok(())
@@ -370,10 +387,12 @@ fn run_args(mut args:impl Iterator<Item=std::ffi::OsString>)->Result<()>{
     eprintln!("Peak range: {min}..{max}; gain: {gain:.9}; effective bits: {bits}");
     let parent=output.parent().filter(|p|!p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let dir=parent.join(format!(".rf-bitreduce-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos()));
-    fs::create_dir(&dir)?;let temp=Temp(dir);let encoded=temp.0.join("encoded.flac");let final_path=temp.0.join("final.flac");
+    fs::create_dir(&dir)?;let temp=Temp(dir);let final_path=temp.0.join("encoded.flac");
+    let desired_metadata=metadata::desired(&h,gain,bits)?;
+    let mut reservation=metadata::Reservation::new(&desired_metadata)?;
     eprintln!("FLAC compression level: 8; encoder threads: {threads}");
     let mut encode_progress=Progress::new("[2/4] Quantizing and encoding", "S", Some(count/h.channels as u64));
-    let mut encoder=Encoder::new(&encoded,h.rate,h.channels,count/h.channels as u64,threads)?;
+    let mut encoder=Encoder::new_padded(&final_path,h.rate,h.channels,count/h.channels as u64,threads,&mut reservation)?;
     let started=Instant::now();
     // MISRC-GUI uses 1,048,576 frames per writer submission.
     // Keep eight batches queued at most; no unbounded buffering.
@@ -384,6 +403,7 @@ fn run_args(mut args:impl Iterator<Item=std::ffi::OsString>)->Result<()>{
         let (tx,rx)=std::sync::mpsc::sync_channel::<Vec<i32>>(QUEUE_DEPTH);
         let channels=h.channels;
         let input_path=&input;
+        let input_header=&h;
         let producer=scope.spawn(move ||->std::result::Result<_,String>{
             let result=(||->Result<_>{
                 let start=Instant::now();
@@ -392,7 +412,7 @@ fn run_args(mut args:impl Iterator<Item=std::ffi::OsString>)->Result<()>{
                 let mut hash=blake3::Hasher::new();
                 let mut prepare_time=Duration::ZERO;
                 let mut send_wait=Duration::ZERO;
-                let count=decode(input_path,channels,|pcm,_|{
+                let count=parallel::decode_ordered(input_path,input_header,decode_threads,|pcm,_|{
                     let mut remaining=pcm;
                     while !remaining.is_empty(){
                         let t=Instant::now();
@@ -457,10 +477,13 @@ fn run_args(mut args:impl Iterator<Item=std::ffi::OsString>)->Result<()>{
         producer_time.saturating_sub(prepare_time+send_wait).as_secs_f64(),prepare_time.as_secs_f64(),send_wait.as_secs_f64());
     eprintln!("Consumer: waiting for PCM {:.2}s | FLAC encoder (including worker waits) {:.2}s",
         receive_wait.as_secs_f64(),encoder_time.as_secs_f64());
-    merge_metadata(&encoded,&final_path,&h,gain,bits)?;
+    drop(reservation);
+    metadata::rewrite(&final_path,&h,&desired_metadata,count/h.channels as u64)?;
+    let output_header=header(&final_path)?;
+    eprintln!("Verification decoder workers: {}",parallel::worker_count(&output_header,decode_threads));
     let mut verify_progress=Progress::new("[4/4] Verifying output", "S", Some(count/h.channels as u64));
     let mut actual_hash=blake3::Hasher::new();
-    let verified=decode(&final_path,h.channels,|pcm,frames|{
+    let verified=parallel::decode_ordered(&final_path,&output_header,decode_threads,|pcm,frames|{
         let mask=(1i32<<(16-bits))-1;
         if pcm.iter().any(|&x|x&mask!=0){return Err(fail("Invalid output quantization"))}
         hash_pcm(&mut actual_hash,pcm);
@@ -469,9 +492,9 @@ fn run_args(mut args:impl Iterator<Item=std::ffi::OsString>)->Result<()>{
     })?;
     if verified!=count{return Err(fail("Output sample count mismatch"))}
     if actual_hash.finalize()!=expected_hash{return Err(fail("Output PCM hash mismatch"))}
-    eprintln!("Verified quantized PCM: BLAKE3 {}",expected_hash.to_hex());
     fs::hard_link(&final_path,&output)?;
     verify_progress.finish();
+    eprintln!("Verified quantized PCM: BLAKE3 {}",expected_hash.to_hex());
     let before=fs::metadata(&input)?.len();let after=fs::metadata(&output)?.len();
     println!("Samples per channel: {}; FLAC: {} -> {} bytes ({:.2}% saved)",count/h.channels as u64,before,after,100.0*(1.0-after as f64/before as f64));Ok(())
 }
@@ -532,7 +555,7 @@ mod tests{
         writer.flush().unwrap();
         drop(writer);
         let original=fs::read(&input).unwrap();
-        let args=vec![input.clone().into_os_string(),output.clone().into_os_string(),"--threads".into(),"4".into()];
+        let args=vec![input.clone().into_os_string(),output.clone().into_os_string(),"--threads".into(),"4".into(),"--decode-threads".into(),"4".into()];
         run_args(args.clone().into_iter()).unwrap();
         assert_eq!(fs::read(&input).unwrap(),original);
         let result=header(&output).unwrap();
@@ -547,7 +570,7 @@ mod tests{
         let expected:Vec<i32>=pcm.iter().map(|&x|quantize(x as i16,gain,6) as i32).collect();
         assert_eq!(decoded,expected);
         let single=temp.0.join("single-thread.flac");
-        run_args(vec![input.clone().into_os_string(),single.clone().into_os_string(),"--threads".into(),"1".into()].into_iter()).unwrap();
+        run_args(vec![input.clone().into_os_string(),single.clone().into_os_string(),"--threads".into(),"1".into(),"--decode-threads".into(),"1".into()].into_iter()).unwrap();
         let mut single_pcm=Vec::new();
         decode(&single,1,|p,_|{single_pcm.extend_from_slice(p);Ok(())}).unwrap();
         assert_eq!(single_pcm,decoded);
