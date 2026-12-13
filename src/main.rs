@@ -185,7 +185,9 @@ fn merge_metadata(encoded:&Path,output:&Path,original:&Header,gain:f64,bits:u32)
 struct Temp(PathBuf);
 impl Drop for Temp{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
 fn run()->Result<()>{
-    let mut args=env::args_os().skip(1);
+    run_args(env::args_os().skip(1))
+}
+fn run_args(mut args:impl Iterator<Item=std::ffi::OsString>)->Result<()>{
     let input=match args.next(){Some(a) if a!="--help" && a!="-h"=>PathBuf::from(a),_=>{println!("Usage: rf-bitreduce INPUT.flac OUTPUT.flac [--bits 6] [--headroom 0.95]");return Ok(())}};
     let output=PathBuf::from(args.next().ok_or_else(||fail("Missing output path"))?);
     let mut bits=6u32;let mut headroom=0.95f64;
@@ -253,6 +255,58 @@ mod tests{
         assert_eq!(decode(&merged,2,|_,_|Ok(())).unwrap(),20000);
         let tags=header(&merged).unwrap().metadata.into_iter().find(|b|b.0==4).unwrap().1;
         assert!(tags.windows(b"RF_QUANTIZATION_BITS=6".len()).any(|x|x==b"RF_QUANTIZATION_BITS=6"));
+    }
+    #[test]
+    fn full_conversion() {
+        let dir=std::env::temp_dir().join(format!("rf-bitreduce-e2e-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir(&dir).unwrap();
+        let temp=Temp(dir);
+        let encoded=temp.0.join("fixture.flac");
+        let input=temp.0.join("input.flac");
+        let output=temp.0.join("output.flac");
+        let pcm:Vec<i32>=(0..100_000).map(|i|((i*7919%24576)-12288)&!15).collect();
+        let mut e=Encoder::new(&encoded,40000,1,pcm.len() as u64).unwrap();
+        e.write(&pcm,pcm.len() as u32).unwrap();
+        e.finish().unwrap();
+        // Install representative RF capture metadata, without quantization tags.
+        let h=header(&encoded).unwrap();
+        let mut tags=Vec::new();
+        let vendor=b"RF fixture";
+        tags.extend_from_slice(&(vendor.len() as u32).to_le_bytes());
+        tags.extend_from_slice(vendor);
+        let values=["RF_SAMPLE_RATE_KHZ=40000","RF_SAMPLE_RATE=40000000","RF_TOTAL_SAMPLES=100000","DURATION_SECONDS=0.002500"];
+        tags.extend_from_slice(&(values.len() as u32).to_le_bytes());
+        for v in values {tags.extend_from_slice(&(v.len() as u32).to_le_bytes());tags.extend_from_slice(v.as_bytes());}
+        let mut reader=BufReader::new(File::open(&encoded).unwrap());
+        use std::io::{Seek,SeekFrom};
+        reader.seek(SeekFrom::Start(4+h.metadata.iter().map(|b|4+b.1.len() as u64).sum::<u64>())).unwrap();
+        let mut writer=BufWriter::new(File::create(&input).unwrap());
+        writer.write_all(b"fLaC").unwrap();
+        block(&mut writer,0,&h.metadata[0].1,false).unwrap();
+        block(&mut writer,4,&tags,true).unwrap();
+        io::copy(&mut reader,&mut writer).unwrap();
+        writer.flush().unwrap();
+        drop(writer);
+        let original=fs::read(&input).unwrap();
+        let args=vec![input.clone().into_os_string(),output.clone().into_os_string()];
+        run_args(args.clone().into_iter()).unwrap();
+        assert_eq!(fs::read(&input).unwrap(),original);
+        let result=header(&output).unwrap();
+        assert_eq!((result.rate,result.channels,result.bits,result.samples),(40000,1,16,100000));
+        let tags=&result.metadata.iter().find(|b|b.0==4).unwrap().1;
+        for v in values {assert!(tags.windows(v.len()).any(|x|x==v.as_bytes()));}
+        let mut decoded=Vec::new();
+        assert_eq!(decode(&output,1,|p,_|{decoded.extend_from_slice(p);Ok(())}).unwrap(),100000);
+        let min=*pcm.iter().min().unwrap() as f64;
+        let max=*pcm.iter().max().unwrap() as f64;
+        let gain=0.95*(31744.0/max).min(-32768.0/min);
+        let expected:Vec<i32>=pcm.iter().map(|&x|quantize(x as i16,gain,6) as i32).collect();
+        assert_eq!(decoded,expected);
+        assert!(fs::metadata(&output).unwrap().len()<original.len() as u64);
+        let saved=fs::read(&output).unwrap();
+        assert!(run_args(args.into_iter()).is_err());
+        assert_eq!(fs::read(&output).unwrap(),saved);
+        eprintln!("RF full conversion verified: {} -> {} bytes",original.len(),saved.len());
     }
     #[test]fn levels(){for x in i16::MIN..=i16::MAX{assert_eq!(quantize(x,1.0,6)%1024,0);}}
     #[test]fn endpoints(){assert_eq!(quantize(-32768,1.0,6),-32768);assert_eq!(quantize(32767,1.0,6),31744);}
