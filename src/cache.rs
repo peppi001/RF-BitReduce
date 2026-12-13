@@ -189,7 +189,8 @@ unsafe extern "C" fn tell(_: *const flac::FLAC__StreamDecoder,pos:*mut u64,user:
     flac::FLAC__STREAM_DECODER_TELL_STATUS_OK
 }
 unsafe extern "C" fn length(_: *const flac::FLAC__StreamDecoder,len:*mut u64,user:*mut c_void)->flac::FLAC__StreamDecoderLengthStatus{
-    *len=(*user.cast::<Cursor<'_>>()).bytes.len() as u64;
+    let c=&*user.cast::<Cursor<'_>>();
+    *len=c.bytes.len() as u64;
     flac::FLAC__STREAM_DECODER_LENGTH_STATUS_OK
 }
 unsafe extern "C" fn eof(_: *const flac::FLAC__StreamDecoder,user:*mut c_void)->flac::FLAC__bool{

@@ -1,6 +1,6 @@
 //! Reserve a header region during encoding, then update it in place.
 use super::*;
-use std::io::{Seek,SeekFrom};
+use std::io::Seek;
 
 const MAX_BLOCK:usize=0xFF_FFFF;
 
