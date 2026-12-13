@@ -16,6 +16,7 @@ struct Progress {
     last: Instant,
     terminal: bool,
     active: bool,
+    rf_rate: Option<f64>,
 }
 
 fn clock(seconds: f64) -> String {
@@ -24,12 +25,52 @@ fn clock(seconds: f64) -> String {
     format!("{:02}:{:02}:{:02}", s / 3600, (s / 60) % 60, s % 60)
 }
 
+fn video_clock(seconds:f64)->String {
+    if !seconds.is_finite()||seconds<0.0{return "--:--:--.---".into()}
+    let ms=(seconds*1000.0).floor() as u64;
+    format!("{:02}:{:02}:{:02}.{:03}",ms/3_600_000,(ms/60_000)%60,(ms/1000)%60,ms%1000)
+}
+
+// RF capture tools often store a deliberately scaled FLAC header rate.
+// Only explicit RF tags (or the CLI override) establish true video time.
+fn tagged_rf_rate(h:&Header)->Option<f64>{
+    let mut hz=None;
+    let mut khz=None;
+    for (_,data) in h.metadata.iter().filter(|(kind,_)|*kind==4) {
+        let mut p=0usize;
+        fn number(data:&[u8],p:&mut usize)->Option<usize>{
+            let end=p.checked_add(4)?;
+            let n=u32::from_le_bytes(data.get(*p..end)?.try_into().ok()?) as usize;
+            *p=end;Some(n)
+        }
+        let vendor=number(data,&mut p)?;
+        p=p.checked_add(vendor)?;
+        let count=number(data,&mut p)?;
+        for _ in 0..count {
+            let n=number(data,&mut p)?;
+            let end=p.checked_add(n)?;
+            let entry=std::str::from_utf8(data.get(p..end)?).ok();
+            p=end;
+            if let Some((key,value))=entry.and_then(|s|s.split_once('=')){
+                let rate=value.trim().parse::<f64>().ok().filter(|x|x.is_finite()&&*x>0.0);
+                if key.eq_ignore_ascii_case("RF_SAMPLE_RATE"){hz=rate;}
+                if key.eq_ignore_ascii_case("RF_SAMPLE_RATE_KHZ"){khz=rate.map(|x|x*1000.0).filter(|x|x.is_finite());}
+            }
+        }
+    }
+    hz.or(khz)
+}
+
 impl Progress {
     fn new(label: &'static str, unit: &'static str, total: Option<u64>) -> Self {
+        Self::with_rate(label,unit,total,None)
+    }
+
+    fn with_rate(label: &'static str, unit: &'static str, total: Option<u64>, rf_rate:Option<f64>) -> Self {
         let now = Instant::now();
         let mut p = Self {
             label, unit, total: total.filter(|&n| n > 0), done: 0,
-            started: now, last: now, terminal: io::stderr().is_terminal(), active: true,
+            started: now, last: now, terminal: io::stderr().is_terminal(), active: true, rf_rate,
         };
         if p.terminal { let _ = writeln!(io::stderr().lock(), "{}", p.label); }
         p.render(false);
@@ -63,7 +104,14 @@ impl Progress {
             None => format!("{} processed  ETA --:--:--", self.done),
         };
         let label = if self.terminal { "" } else { self.label };
-        let message = format!("{}{}{} | {:.2} M{}/s | {}{}", label, if label.is_empty() { "" } else { " " }, status, speed/1_000_000.0, self.unit, clock(elapsed), if finished { " | done" } else { "" });
+        let video=match self.rf_rate {
+            Some(rate)=>{
+                let total=self.total.map(|n|video_clock(n as f64/rate)).unwrap_or_else(||"--:--:--.---".into());
+                format!(" | Video {}/{} | {:.2}x",video_clock(self.done as f64/rate),total,speed/rate)
+            }
+            None=>String::new(),
+        };
+        let message = format!("{}{}{} | {:.2} M{}/s{} | {}{}", label, if label.is_empty() { "" } else { " " }, status, speed/1_000_000.0, self.unit, video, clock(elapsed), if finished { " | done" } else { "" });
         let mut out = io::stderr().lock();
         // Ignore display failures; progress is not part of the output data.
         if self.terminal && !finished {
@@ -354,13 +402,14 @@ fn run_args(mut args:impl Iterator<Item=std::ffi::OsString>)->Result<()>{
     let input=match args.next(){
         Some(a) if a=="--benchmark" || a=="benchmark"=>return benchmark::run(args),
         Some(a) if a!="--help" && a!="-h"=>PathBuf::from(a),
-        _=>{println!("Usage: rf-bitreduce INPUT.flac OUTPUT.flac [--bits 6] [--headroom 0.95] [--threads auto|1..64] [--decode-threads auto|1..16]\n       rf-bitreduce --benchmark INPUT.flac [--samples 100000000] [--runs 3] [--threads 1,2,4,8,10,16,20] [--bits 6] [--headroom 0.95]");return Ok(())}
+        _=>{println!("Usage: rf-bitreduce INPUT.flac OUTPUT.flac [--bits 6] [--headroom 0.95] [--threads auto|1..64] [--decode-threads auto|1..16] [--rf-rate HZ]\n       rf-bitreduce --benchmark INPUT.flac [--samples 100000000] [--runs 3] [--threads 1,2,4,8,10,16,20] [--bits 6] [--headroom 0.95]");return Ok(())}
     };
     let output=PathBuf::from(args.next().ok_or_else(||fail("Missing output path"))?);
     let mut bits=6u32;let mut headroom=0.95f64;
     let mut threads=auto_threads();
     let mut decode_threads=auto_threads();
-    while let Some(a)=args.next(){let v=args.next().ok_or_else(||fail("Missing option value"))?;let v=v.to_str().ok_or_else(||fail("Invalid option value"))?;match a.to_str(){Some("--bits")=>bits=v.parse()?,Some("--headroom")=>headroom=v.parse()?,Some("--threads")=>threads=if v=="auto"{auto_threads()}else{v.parse()?},Some("--decode-threads")=>decode_threads=if v=="auto"{auto_threads()}else{v.parse()?},_=>return Err(fail("Unknown option"))}}
+    let mut rf_rate_override:Option<f64>=None;
+    while let Some(a)=args.next(){let v=args.next().ok_or_else(||fail("Missing option value"))?;let v=v.to_str().ok_or_else(||fail("Invalid option value"))?;match a.to_str(){Some("--bits")=>bits=v.parse()?,Some("--headroom")=>headroom=v.parse()?,Some("--threads")=>threads=if v=="auto"{auto_threads()}else{v.parse()?},Some("--decode-threads")=>decode_threads=if v=="auto"{auto_threads()}else{v.parse()?},Some("--rf-rate")=>rf_rate_override=Some(v.parse()?),_=>return Err(fail("Unknown option"))}}
     if !(2..=15).contains(&bits)|| !headroom.is_finite()||headroom<=0.0||headroom>1.0{return Err(fail("Invalid bits or headroom"))}
     if !(1..=64).contains(&threads){return Err(fail("Threads must be auto or an integer from 1 to 64"))}
     if !(1..=16).contains(&decode_threads){return Err(fail("Decode threads must be auto or an integer from 1 to 16"))}
@@ -369,15 +418,16 @@ fn run_args(mut args:impl Iterator<Item=std::ffi::OsString>)->Result<()>{
     if h.bits!=16{return Err(fail("Only 16-bit native FLAC input is supported in this release"))}
     // Validate comments before any expensive processing.
     comments(h.metadata.iter().find(|b|b.0==4).map(|b|b.1.as_slice()),1.0,bits)?;
+    if rf_rate_override.is_some_and(|r|!r.is_finite()||r<=0.0){return Err(fail("RF rate must be a positive finite frequency in Hz"))}
+    let rf_rate=rf_rate_override.or_else(||tagged_rf_rate(&h));
+    match rf_rate {
+        Some(rate)=>eprintln!("RF sample rate: {:.6} MSPS{}; video duration: {}",rate/1e6,if rf_rate_override.is_some(){" (override)"}else{" (metadata)"},if h.samples==0{"unknown".into()}else{video_clock(h.samples as f64/rate)}),
+        None=>eprintln!("RF sample rate unavailable; use --rf-rate HZ for true video time."),
+    }
     let actual_decode_threads=parallel::worker_count(&h,decode_threads);
-    eprintln!("Decoder workers: {actual_decode_threads} (requested {decode_threads})");
-    let mut scan=Progress::new("[1/4] Scanning peaks", "S", Some(h.samples));
-    let mut min=0i16;let mut max=0i16;
-    let count=parallel::decode_ordered(&input,&h,decode_threads,|pcm,frames|{
-        for &x in pcm {let x=x as i16;min=min.min(x);max=max.max(x);}
-        scan.advance(frames as u64);
-        Ok(())
-    })?;
+    eprintln!("Peak scan workers: {}; decoder workers: {actual_decode_threads} (requested {decode_threads})",parallel::peak_workers(&h,decode_threads));
+    let mut scan=Progress::with_rate("[1/4] Scanning peaks", "S", Some(h.samples),rf_rate);
+    let (count,min,max)=parallel::scan_peaks(&input,&h,decode_threads,|frames|scan.advance(frames))?;
     if count==0||count%h.channels as u64!=0||(h.samples!=0&&count/h.channels as u64!=h.samples){return Err(fail("Input sample count mismatch"))}
     scan.finish();
     let step=(1i32<<(16-bits)) as f64;
@@ -391,7 +441,7 @@ fn run_args(mut args:impl Iterator<Item=std::ffi::OsString>)->Result<()>{
     let desired_metadata=metadata::desired(&h,gain,bits)?;
     let mut reservation=metadata::Reservation::new(&desired_metadata)?;
     eprintln!("FLAC compression level: 8; encoder threads: {threads}");
-    let mut encode_progress=Progress::new("[2/4] Quantizing and encoding", "S", Some(count/h.channels as u64));
+    let mut encode_progress=Progress::with_rate("[2/4] Quantizing and encoding", "S", Some(count/h.channels as u64),rf_rate);
     let mut encoder=Encoder::new_padded(&final_path,h.rate,h.channels,count/h.channels as u64,threads,&mut reservation)?;
     let started=Instant::now();
     // MISRC-GUI uses 1,048,576 frames per writer submission.
@@ -481,7 +531,7 @@ fn run_args(mut args:impl Iterator<Item=std::ffi::OsString>)->Result<()>{
     metadata::rewrite(&final_path,&h,&desired_metadata,count/h.channels as u64)?;
     let output_header=header(&final_path)?;
     eprintln!("Verification decoder workers: {}",parallel::worker_count(&output_header,decode_threads));
-    let mut verify_progress=Progress::new("[4/4] Verifying output", "S", Some(count/h.channels as u64));
+    let mut verify_progress=Progress::with_rate("[4/4] Verifying output", "S", Some(count/h.channels as u64),rf_rate);
     let mut actual_hash=blake3::Hasher::new();
     let verified=parallel::decode_ordered(&final_path,&output_header,decode_threads,|pcm,frames|{
         let mask=(1i32<<(16-bits))-1;
@@ -554,6 +604,7 @@ mod tests{
         io::copy(&mut reader,&mut writer).unwrap();
         writer.flush().unwrap();
         drop(writer);
+        assert_eq!(tagged_rf_rate(&header(&input).unwrap()),Some(40_000_000.0));
         let original=fs::read(&input).unwrap();
         let args=vec![input.clone().into_os_string(),output.clone().into_os_string(),"--threads".into(),"4".into(),"--decode-threads".into(),"4".into()];
         run_args(args.clone().into_iter()).unwrap();
@@ -585,6 +636,8 @@ mod tests{
     fn progress_clock() {
         assert_eq!(clock(3661.0), "01:01:01");
         assert_eq!(clock(f64::NAN), "--:--:--");
+        assert_eq!(video_clock(1_950_351_360f64/40_000_000.0),"00:00:48.758");
+        assert_eq!(video_clock(3661.125),"01:01:01.125");
     }
     #[test]
     fn lookup_matches_original_quantizer() {
