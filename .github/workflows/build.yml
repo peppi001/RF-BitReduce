@@ -9,37 +9,45 @@ jobs:
     runs-on: ubuntu-latest
     container: debian:12
     steps:
-      - run: apt-get update && apt-get install -y --no-install-recommends cargo rustc ca-certificates git flac zip
+      - run: apt-get update && apt-get install -y --no-install-recommends build-essential cmake curl ca-certificates git
       - uses: actions/checkout@v4
+      - name: Install Rust
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - run: cargo test && cargo build --release
-      - run: |
-          mkdir dist
-          cp target/release/rf-bitreduce dist/
-          cp /usr/bin/flac dist/
-          ldd dist/flac
-          cp README.md dist/
+      - name: Check runtime linkage
+        run: |
+          ldd target/release/rf-bitreduce
+          if ldd target/release/rf-bitreduce | grep -Ei 'libFLAC|libogg|not found'; then exit 1; fi
+          target/release/rf-bitreduce --help
       - uses: actions/upload-artifact@v4
         with:
           name: RF-BitReduce-debian12-x86_64
-          path: dist/
+          path: |
+            target/release/rf-bitreduce
+            README.md
+            THIRD_PARTY_NOTICES.md
   windows:
     runs-on: windows-latest
+    env:
+      RUSTFLAGS: "-C target-feature=+crt-static"
+      CMAKE_POLICY_VERSION_MINIMUM: "3.5"
     steps:
       - uses: actions/checkout@v4
-      - run: cargo test; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; cargo build --release
-      - shell: pwsh
+      - name: Build and test
+        shell: pwsh
         run: |
-          New-Item -ItemType Directory dist
-          Copy-Item target/release/rf-bitreduce.exe dist/
-          Invoke-WebRequest https://downloads.xiph.org/releases/flac/flac-1.5.0-win.zip -OutFile flac.zip
-          Expand-Archive flac.zip flac-dist
-          $flac = Get-ChildItem flac-dist -Recurse -Filter flac.exe | Where-Object { $_.FullName -match 'win64|x64' } | Select-Object -First 1
-          if (-not $flac) { throw '64-bit FLAC executable not found' }
-          Copy-Item $flac.FullName dist/
-          Copy-Item README.md dist/
-          & dist/flac.exe --version
+          cargo test --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --release --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & target/x86_64-pc-windows-msvc/release/rf-bitreduce.exe --help
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@v4
         with:
           name: RF-BitReduce-windows-x86_64
-          path: dist/
+          path: |
+            target/x86_64-pc-windows-msvc/release/rf-bitreduce.exe
+            README.md
+            THIRD_PARTY_NOTICES.md

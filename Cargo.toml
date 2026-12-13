@@ -1,7 +1,10 @@
 [package]
 name = "rf-bitreduce"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
+
+[dependencies]
+libflac-sys = { version = "=0.3.4", default-features = false, features = ["build-flac"] }
 
 [profile.release]
 lto = true

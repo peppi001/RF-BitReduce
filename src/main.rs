@@ -1,4 +1,4 @@
-use std::{env, fs::{self, File}, io::{self, Read, Write, BufReader, BufWriter}, path::{Path, PathBuf}, process::{Command, Stdio}};
+use std::{env, fs::{self, File}, io::{self, Read, Write, BufReader, BufWriter}, path::{Path, PathBuf}, ffi::{CString, c_void}};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 fn fail(s: &str) -> Box<dyn std::error::Error> { io::Error::new(io::ErrorKind::Other,s).into() }
@@ -20,31 +20,123 @@ fn header(path:&Path)->Result<Header>{
     let s=u64::from_be_bytes(blocks[0].1[10..18].try_into()?);
     Ok(Header{rate:(s>>44) as u32,channels:((s>>41)&7) as u32+1,bits:((s>>36)&31) as u32+1,samples:s&0xfffffffff,metadata:blocks})
 }
-fn flac()->PathBuf{
-    if let Some(p)=env::var_os("RF_BITREDUCE_FLAC"){return p.into()}
-    if let Ok(p)=env::current_exe(){let p=p.with_file_name(if cfg!(windows){"flac.exe"}else{"flac"});if p.is_file(){return p}}
-    "flac".into()
+use libflac_sys as flac;
+
+fn path_cstr(path: &Path) -> Result<CString> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        Ok(CString::new(path.as_os_str().as_bytes())?)
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(CString::new(path.to_str().ok_or_else(||fail("Invalid Unicode path"))?)?)
+    }
 }
-fn decode<F:FnMut(i16)->Result<()>>(input:&Path,mut callback:F)->Result<u64>{
-    let mut child=Command::new(flac()).args(["--silent","--decode","--stdout","--force-raw-format","--endian=little","--sign=signed","--"]).arg(input).stdout(Stdio::piped()).spawn()?;
-    let result=(||->Result<u64>{
-        let mut r=BufReader::with_capacity(1024*1024,child.stdout.take().unwrap());
-        let mut buf=[0u8;65536]; let mut count=0; let mut carry=None;
-        loop {
-            let n=r.read(&mut buf)?; if n==0{break}
-            let mut i=0;
-            if let Some(lo)=carry.take(){callback(i16::from_le_bytes([lo,buf[0]]))?;count+=1;i=1;}
-            while i+1<n{callback(i16::from_le_bytes([buf[i],buf[i+1]]))?;count+=1;i+=2;}
-            if i<n{carry=Some(buf[i]);}
+
+struct Decoder(*mut flac::FLAC__StreamDecoder);
+impl Drop for Decoder {
+    fn drop(&mut self) { if !self.0.is_null() { unsafe { flac::FLAC__stream_decoder_delete(self.0); } } }
+}
+struct DecodeContext<F> {
+    callback: F,
+    count: u64,
+    error: Option<String>,
+    channels: u32,
+}
+unsafe extern "C" fn decoder_write<F: FnMut(&[i32], u32) -> Result<()>>(
+    decoder: *const flac::FLAC__StreamDecoder,
+    _frame: *const flac::FLAC__Frame,
+    buffer: *const *const i32,
+    data: *mut c_void,
+) -> flac::FLAC__StreamDecoderWriteStatus {
+    let ctx = &mut *(data as *mut DecodeContext<F>);
+    let channels = flac::FLAC__stream_decoder_get_channels(decoder);
+    let bits = flac::FLAC__stream_decoder_get_bits_per_sample(decoder);
+    let frames = flac::FLAC__stream_decoder_get_blocksize(decoder);
+    if channels != ctx.channels || bits != 16 || frames == 0 {
+        ctx.error = Some("Unexpected FLAC frame format".into());
+        return flac::FLAC__STREAM_DECODER_WRITE_STATUS_ABORT;
+    }
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let planes = std::slice::from_raw_parts(buffer, channels as usize);
+        let mut interleaved = Vec::with_capacity(frames as usize * channels as usize);
+        for i in 0..frames as usize {
+            for &plane in planes { interleaved.push(*plane.add(i)); }
         }
-        if carry.is_some(){return Err(fail("Incomplete PCM sample"))}
-        Ok(count)
-    })();
-    if result.is_err(){let _=child.kill();}
-    let status=child.wait()?;
-    let count=result?;
-    if !status.success(){return Err(fail("FLAC decoder failed"))}
-    Ok(count)
+        (ctx.callback)(&interleaved, frames)?;
+        ctx.count += interleaved.len() as u64;
+        Ok::<(), Box<dyn std::error::Error>>(())
+    }));
+    match result {
+        Ok(Ok(())) => flac::FLAC__STREAM_DECODER_WRITE_STATUS_CONTINUE,
+        Ok(Err(e)) => { ctx.error=Some(e.to_string()); flac::FLAC__STREAM_DECODER_WRITE_STATUS_ABORT }
+        Err(_) => { ctx.error=Some("Decoder callback panicked".into()); flac::FLAC__STREAM_DECODER_WRITE_STATUS_ABORT }
+    }
+}
+unsafe extern "C" fn decoder_error<F>(
+    _decoder: *const flac::FLAC__StreamDecoder,
+    status: flac::FLAC__StreamDecoderErrorStatus,
+    data: *mut c_void,
+) {
+    let ctx = &mut *(data as *mut DecodeContext<F>);
+    ctx.error = Some(format!("FLAC decoder error: {status:?}"));
+}
+fn decode<F: FnMut(&[i32], u32) -> Result<()>>(input: &Path, channels:u32, callback:F) -> Result<u64> {
+    let name = path_cstr(input)?;
+    let mut ctx = DecodeContext { callback, count:0, error:None, channels };
+    unsafe {
+        let decoder=Decoder(flac::FLAC__stream_decoder_new());
+        if decoder.0.is_null() { return Err(fail("Could not allocate FLAC decoder")); }
+        if flac::FLAC__stream_decoder_set_md5_checking(decoder.0, 1)==0 {
+            return Err(fail("Could not enable FLAC MD5 checking"));
+        }
+        let status=flac::FLAC__stream_decoder_init_file(decoder.0,name.as_ptr(),Some(decoder_write::<F>),None,Some(decoder_error::<F>),(&mut ctx as *mut DecodeContext<F>).cast());
+        if status != flac::FLAC__STREAM_DECODER_INIT_STATUS_OK { return Err(fail(&format!("FLAC decoder initialization failed: {status:?}"))); }
+        let ok=flac::FLAC__stream_decoder_process_until_end_of_stream(decoder.0);
+        let md5=flac::FLAC__stream_decoder_finish(decoder.0);
+        if let Some(error)=ctx.error {return Err(fail(&error));}
+        if ok==0 || md5==0 {return Err(fail("FLAC decoding or MD5 verification failed"));}
+        Ok(ctx.count)
+    }
+}
+struct Encoder(*mut flac::FLAC__StreamEncoder);
+impl Drop for Encoder {
+    fn drop(&mut self) { if !self.0.is_null() { unsafe { flac::FLAC__stream_encoder_delete(self.0); } } }
+}
+impl Encoder {
+    fn new(path:&Path, rate:u32, channels:u32, frames:u64)->Result<Self> {
+        let name=path_cstr(path)?;
+        unsafe {
+            let e=Self(flac::FLAC__stream_encoder_new());
+            if e.0.is_null(){return Err(fail("Could not allocate FLAC encoder"))}
+            if flac::FLAC__stream_encoder_set_verify(e.0,1)==0
+                || flac::FLAC__stream_encoder_set_compression_level(e.0,8)==0
+                || flac::FLAC__stream_encoder_set_channels(e.0,channels)==0
+                || flac::FLAC__stream_encoder_set_bits_per_sample(e.0,16)==0
+                || flac::FLAC__stream_encoder_set_sample_rate(e.0,rate)==0
+                || flac::FLAC__stream_encoder_set_total_samples_estimate(e.0,frames)==0 {
+                return Err(fail("Invalid FLAC encoder configuration"));
+            }
+            // Permit valid native FLAC rates outside the streamable subset.
+            if flac::FLAC__stream_encoder_set_streamable_subset(e.0,0)==0 {
+                return Err(fail("Could not configure FLAC subset"));
+            }
+            let status=flac::FLAC__stream_encoder_init_file(e.0,name.as_ptr(),None,std::ptr::null_mut());
+            if status!=flac::FLAC__STREAM_ENCODER_INIT_STATUS_OK{return Err(fail(&format!("FLAC encoder initialization failed: {status:?}")))}
+            Ok(e)
+        }
+    }
+    fn write(&mut self, pcm:&[i32], frames:u32)->Result<()> {
+        if unsafe{flac::FLAC__stream_encoder_process_interleaved(self.0,pcm.as_ptr(),frames)}==0 {
+            return Err(fail("FLAC encoding failed"));
+        }
+        Ok(())
+    }
+    fn finish(self)->Result<()> {
+        if unsafe{flac::FLAC__stream_encoder_finish(self.0)}==0 {return Err(fail("FLAC encoder finalization or verification failed"))}
+        Ok(())
+    }
 }
 fn quantize(x:i16,gain:f64,bits:u32)->i16{
     let step=(1i32<<(16-bits)) as f64;
@@ -106,7 +198,7 @@ fn run()->Result<()>{
     comments(h.metadata.iter().find(|b|b.0==4).map(|b|b.1.as_slice()),1.0,bits)?;
     eprintln!("Pass 1/2: scanning signal peaks...");
     let mut min=0i16;let mut max=0i16;
-    let count=decode(&input,|x|{min=min.min(x);max=max.max(x);Ok(())})?;
+    let count=decode(&input,h.channels,|pcm,_|{for &x in pcm {let x=x as i16;min=min.min(x);max=max.max(x);}Ok(())})?;
     if count==0||count%h.channels as u64!=0||(h.samples!=0&&count/h.channels as u64!=h.samples){return Err(fail("Input sample count mismatch"))}
     let step=(1i32<<(16-bits)) as f64;
     let positive=((1i32<<(bits-1))-1) as f64*step;
@@ -117,13 +209,22 @@ fn run()->Result<()>{
     let dir=parent.join(format!(".rf-bitreduce-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos()));
     fs::create_dir(&dir)?;let temp=Temp(dir);let encoded=temp.0.join("encoded.flac");let final_path=temp.0.join("final.flac");
     eprintln!("Pass 2/2: quantizing and encoding...");
-    let mut child=Command::new(flac()).args(["--silent","-8","--verify","--force-raw-format","--endian=little","--sign=signed","--bps=16"]).arg(format!("--channels={}",h.channels)).arg(format!("--sample-rate={}",h.rate)).arg("--no-seektable").arg("-o").arg(&encoded).arg("-").stdin(Stdio::piped()).spawn()?;
-    let processed=(||->Result<u64>{let mut w=BufWriter::with_capacity(1024*1024,child.stdin.take().unwrap());let n=decode(&input,|x|{w.write_all(&quantize(x,gain,bits).to_le_bytes())?;Ok(())})?;w.flush()?;Ok(n)})();
-    if processed.is_err(){let _=child.kill();}
-    let status=child.wait()?;
-    if processed?!=count||!status.success(){return Err(fail("Encoding failed or input changed"))}
+    let mut encoder=Encoder::new(&encoded,h.rate,h.channels,count/h.channels as u64)?;
+    let mut quantized=Vec::new();
+    let processed=decode(&input,h.channels,|pcm,frames|{
+        quantized.clear();
+        quantized.extend(pcm.iter().map(|&x|quantize(x as i16,gain,bits) as i32));
+        encoder.write(&quantized,frames)
+    })?;
+    if processed!=count{return Err(fail("Input sample count changed"))}
+    encoder.finish()?;
     merge_metadata(&encoded,&final_path,&h,gain,bits)?;
-    if !Command::new(flac()).args(["--silent","--test","--"]).arg(&final_path).status()?.success(){return Err(fail("Output integrity verification failed"))}
+    let verified=decode(&final_path,h.channels,|pcm,_|{
+        let mask=(1i32<<(16-bits))-1;
+        if pcm.iter().any(|&x|x&mask!=0){return Err(fail("Invalid output quantization"))}
+        Ok(())
+    })?;
+    if verified!=count{return Err(fail("Output sample count mismatch"))}
     fs::hard_link(&final_path,&output)?;
     let before=fs::metadata(&input)?.len();let after=fs::metadata(&output)?.len();
     println!("Samples per channel: {}; FLAC: {} -> {} bytes ({:.2}% saved)",count/h.channels as u64,before,after,100.0*(1.0-after as f64/before as f64));Ok(())
@@ -132,6 +233,27 @@ fn main(){if let Err(e)=run(){eprintln!("Error: {e}");std::process::exit(1)}}
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn native_flac_roundtrip() {
+        let dir=std::env::temp_dir().join(format!("rf-bitreduce-test-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir(&dir).unwrap();
+        let temp=Temp(dir);
+        let path=temp.0.join("RF test - é.flac");
+        let pcm:Vec<i32>=(0..20000).map(|i|((i%64)-32)*1024).collect();
+        let mut e=Encoder::new(&path,40000,2,10000).unwrap();
+        e.write(&pcm,10000).unwrap();
+        e.finish().unwrap();
+        let h=header(&path).unwrap();
+        assert_eq!((h.rate,h.channels,h.bits,h.samples),(40000,2,16,10000));
+        let mut decoded=Vec::new();
+        assert_eq!(decode(&path,2,|p,_|{decoded.extend_from_slice(p);Ok(())}).unwrap(),20000);
+        assert_eq!(decoded,pcm);
+        let merged=temp.0.join("merged.flac");
+        merge_metadata(&path,&merged,&h,2.5,6).unwrap();
+        assert_eq!(decode(&merged,2,|_,_|Ok(())).unwrap(),20000);
+        let tags=header(&merged).unwrap().metadata.into_iter().find(|b|b.0==4).unwrap().1;
+        assert!(tags.windows(b"RF_QUANTIZATION_BITS=6".len()).any(|x|x==b"RF_QUANTIZATION_BITS=6"));
+    }
     #[test]fn levels(){for x in i16::MIN..=i16::MAX{assert_eq!(quantize(x,1.0,6)%1024,0);}}
     #[test]fn endpoints(){assert_eq!(quantize(-32768,1.0,6),-32768);assert_eq!(quantize(32767,1.0,6),31744);}
     #[test]fn rounding(){assert_eq!(quantize(700,1.0,6),1024);assert_eq!(quantize(-700,1.0,6),-1024);}

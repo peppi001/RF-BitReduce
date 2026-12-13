@@ -1,6 +1,6 @@
 # RF-BitReduce
 
-Streaming RF capture bit-depth reduction for native 16-bit FLAC. Preserves stored sample rate, channel count, sample count and RF tags. Uses the reference FLAC command-line encoder/decoder (bundled where available or installed on PATH).
+Streaming RF capture bit-depth reduction for native 16-bit FLAC. The reference libFLAC codec is statically linked into the executable. No external FLAC tool, Python, FFmpeg or additional codec runtime is needed. Debian builds use the standard OS C runtime; Windows builds request static CRT linkage.
 
 ## Usage
 
@@ -8,6 +8,8 @@ Streaming RF capture bit-depth reduction for native 16-bit FLAC. Preserves store
 rf-bitreduce input.flac output.flac --bits 6 --headroom 0.95
 ```
 
-Two passes: scan full-file peaks, then apply one constant gain and round to the selected number of effective bits, without dither. No resampling. The original file is never overwritten. The output remains 16-bit FLAC with unused low bits zero. Gain and quantizer settings are recorded as tags. Quantization is irreversible. Keep original captures until quality is validated. Existing seek offsets are discarded; STREAMINFO and MD5 are regenerated. Other metadata is copied, including RF sample-rate tags. Requires a filesystem supporting hard links for safe no-overwrite publication. Debian requires the FLAC runtime libraries (install `flac` if missing). Windows and Debian builds are available through Actions artifacts after successful CI.
+Two passes: scan full-file peaks, then apply one constant gain and round to the selected number of effective bits, without dither. No resampling. The original file is never overwritten. The output remains 16-bit FLAC with unused low bits zero. Gain and quantizer settings are recorded as tags. Quantization is irreversible. Keep original captures until quality is validated. Existing seek offsets are discarded; STREAMINFO and MD5 are regenerated. Other metadata is copied, including RF sample-rate tags. Requires a filesystem supporting hard links for safe no-overwrite publication.
 
-Build: `cargo build --release`. Test: `cargo test`.
+FLAC encoding uses level 8 with verification. Input and final output are decoded and checked for FLAC errors, MD5 (where present), sample count and output quantization.
+
+Build from source: Rust, Cargo, CMake and a C compiler are needed **only for compilation**. Run `cargo test` and `cargo build --release`. Windows and Debian binaries are available through Actions artifacts after successful CI.
