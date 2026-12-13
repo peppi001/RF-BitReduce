@@ -1,0 +1,45 @@
+name: Build
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  debian12:
+    runs-on: ubuntu-latest
+    container: debian:12
+    steps:
+      - run: apt-get update && apt-get install -y --no-install-recommends cargo rustc ca-certificates git flac zip
+      - uses: actions/checkout@v4
+      - run: cargo test && cargo build --release
+      - run: |
+          mkdir dist
+          cp target/release/rf-bitreduce dist/
+          cp /usr/bin/flac dist/
+          ldd dist/flac
+          cp README.md dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: RF-BitReduce-debian12-x86_64
+          path: dist/
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; cargo build --release
+      - shell: pwsh
+        run: |
+          New-Item -ItemType Directory dist
+          Copy-Item target/release/rf-bitreduce.exe dist/
+          Invoke-WebRequest https://downloads.xiph.org/releases/flac/flac-1.5.0-win.zip -OutFile flac.zip
+          Expand-Archive flac.zip flac-dist
+          $flac = Get-ChildItem flac-dist -Recurse -Filter flac.exe | Where-Object { $_.FullName -match 'win64|x64' } | Select-Object -First 1
+          if (-not $flac) { throw '64-bit FLAC executable not found' }
+          Copy-Item $flac.FullName dist/
+          Copy-Item README.md dist/
+          & dist/flac.exe --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: RF-BitReduce-windows-x86_64
+          path: dist/
