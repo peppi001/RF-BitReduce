@@ -135,9 +135,7 @@ impl Drop for Progress {
 
 struct Header { rate:u32, channels:u32, bits:u32, samples:u64, metadata:Vec<(u8,Vec<u8>)> }
 fn header(path:&Path)->Result<Header>{
-    read_header(BufReader::new(File::open(path)?))
-}
-fn read_header(mut f:impl Read)->Result<Header>{
+    let mut f=BufReader::new(File::open(path)?);
     let mut magic=[0;4]; f.read_exact(&mut magic)?;
     if &magic!=b"fLaC" { return Err(fail("Expected native FLAC")); }
     let mut blocks=Vec::new();
@@ -156,8 +154,6 @@ use libflac_sys as flac;
 mod benchmark;
 mod parallel;
 mod metadata;
-mod cache;
-use cache::Source;
 
 fn path_cstr(path: &Path) -> Result<CString> {
     #[cfg(unix)]
@@ -231,18 +227,15 @@ fn decode<F: FnMut(&[i32], u32) -> Result<()>>(input: &Path, channels:u32, callb
     decode_with_limit(input,channels,None,callback)
 }
 fn decode_with_limit<F: FnMut(&[i32], u32) -> Result<()>>(input: &Path, channels:u32, limit:Option<u64>, callback:F) -> Result<u64> {
-    decode_source(Source::File(input),channels,limit,callback)
-}
-fn decode_source<F:FnMut(&[i32],u32)->Result<()>>(input:Source<'_>,channels:u32,limit:Option<u64>,callback:F)->Result<u64>{
+    let name = path_cstr(input)?;
     let mut ctx = DecodeContext { callback, count:0, error:None, channels, interleaved:Vec::new() };
-    let mut cursor=cache::Cursor::new();
     unsafe {
         let decoder=Decoder(flac::FLAC__stream_decoder_new());
         if decoder.0.is_null() { return Err(fail("Could not allocate FLAC decoder")); }
         if flac::FLAC__stream_decoder_set_md5_checking(decoder.0, if limit.is_some(){0}else{1})==0 {
             return Err(fail("Could not enable FLAC MD5 checking"));
         }
-        let status=cursor.init(input,decoder.0,Some(decoder_write::<F>),Some(decoder_error::<F>),(&mut ctx as *mut DecodeContext<F>).cast())?;
+        let status=flac::FLAC__stream_decoder_init_file(decoder.0,name.as_ptr(),Some(decoder_write::<F>),None,Some(decoder_error::<F>),(&mut ctx as *mut DecodeContext<F>).cast());
         if status != flac::FLAC__STREAM_DECODER_INIT_STATUS_OK { return Err(fail(&format!("FLAC decoder initialization failed: {status:?}"))); }
         let ok=if let Some(limit)=limit {
             let mut ok=1;
@@ -428,7 +421,7 @@ fn run_args(mut args:impl Iterator<Item=std::ffi::OsString>)->Result<()>{
     let input=match args.next(){
         Some(a) if a=="--benchmark" || a=="benchmark"=>return benchmark::run(args),
         Some(a) if a!="--help" && a!="-h"=>PathBuf::from(a),
-        _=>{println!("Usage: rf-bitreduce INPUT.flac OUTPUT.flac [--bits 6] [--headroom 0.95] [--threads auto|1..64] [--decode-threads auto|1..64] [--scan-threads auto|1..64] [--hash-threads auto|1..8] [--cache auto|off|ram] [--rf-rate HZ]\n       rf-bitreduce --benchmark INPUT.flac [--samples 100000000] [--runs 3] [--threads 1,2,4,8,10,16,20] [--bits 6] [--headroom 0.95]");return Ok(())}
+        _=>{println!("Usage: rf-bitreduce INPUT.flac OUTPUT.flac [--bits 6] [--headroom 0.95] [--threads auto|1..64] [--decode-threads auto|1..64] [--scan-threads auto|1..64] [--verify-threads auto|1..64] [--hash-threads auto|1..8] [--rf-rate HZ]\n       rf-bitreduce --benchmark INPUT.flac [--samples 100000000] [--runs 3] [--threads 1,2,4,8,10,16,20] [--bits 6] [--headroom 0.95]");return Ok(())}
     };
     let output=PathBuf::from(args.next().ok_or_else(||fail("Missing output path"))?);
     let mut bits=6u32;let mut headroom=0.95f64;
@@ -436,17 +429,17 @@ fn run_args(mut args:impl Iterator<Item=std::ffi::OsString>)->Result<()>{
     let mut decode_threads=auto_decode_threads();
     let mut scan_threads=auto_scan_threads();
     let mut hash_threads=(available_threads()/6).clamp(1,4);
-    let mut cache_mode=cache::Mode::Auto;
+    let mut verify_threads=None::<u32>;
     let mut rf_rate_override:Option<f64>=None;
-    while let Some(a)=args.next(){let v=args.next().ok_or_else(||fail("Missing option value"))?;let v=v.to_str().ok_or_else(||fail("Invalid option value"))?;match a.to_str(){Some("--bits")=>bits=v.parse()?,Some("--headroom")=>headroom=v.parse()?,Some("--threads")=>threads=if v=="auto"{auto_threads()}else{v.parse()?},Some("--decode-threads")=>decode_threads=if v=="auto"{auto_decode_threads()}else{v.parse()?},Some("--scan-threads")=>scan_threads=if v=="auto"{auto_scan_threads()}else{v.parse()?},Some("--hash-threads")=>hash_threads=if v=="auto"{(available_threads()/6).clamp(1,4)}else{v.parse()?},Some("--cache")=>cache_mode=cache::Mode::parse(v)?,Some("--rf-rate")=>rf_rate_override=Some(v.parse()?),_=>return Err(fail("Unknown option"))}}
+    while let Some(a)=args.next(){let v=args.next().ok_or_else(||fail("Missing option value"))?;let v=v.to_str().ok_or_else(||fail("Invalid option value"))?;match a.to_str(){Some("--bits")=>bits=v.parse()?,Some("--headroom")=>headroom=v.parse()?,Some("--threads")=>threads=if v=="auto"{auto_threads()}else{v.parse()?},Some("--decode-threads")=>decode_threads=if v=="auto"{auto_decode_threads()}else{v.parse()?},Some("--scan-threads")=>scan_threads=if v=="auto"{auto_scan_threads()}else{v.parse()?},Some("--hash-threads")=>hash_threads=if v=="auto"{(available_threads()/6).clamp(1,4)}else{v.parse()?},Some("--verify-threads")=>verify_threads=if v=="auto"{None}else{Some(v.parse()?)},Some("--rf-rate")=>rf_rate_override=Some(v.parse()?),_=>return Err(fail("Unknown option"))}}
     if !(2..=15).contains(&bits)|| !headroom.is_finite()||headroom<=0.0||headroom>1.0{return Err(fail("Invalid bits or headroom"))}
     if !(1..=64).contains(&threads){return Err(fail("Threads must be auto or an integer from 1 to 64"))}
     if !(1..=64).contains(&decode_threads)||!(1..=64).contains(&scan_threads){return Err(fail("Decode and scan threads must be auto or an integer from 1 to 64"))}
-    if output.exists(){return Err(fail("Output already exists"))}
     if !(1..=8).contains(&hash_threads){return Err(fail("Hash threads must be auto or an integer from 1 to 8"))}
-    let cached=cache::load(&input,cache_mode)?;
-    let source=match cached.as_deref(){Some(bytes)=>Source::Ram(bytes),None=>Source::File(&input)};
-    let h=match source{Source::Ram(bytes)=>read_header(bytes)?,Source::File(path)=>header(path)?};
+    let verify_threads=verify_threads.unwrap_or_else(||available_threads().saturating_sub(hash_threads+1).clamp(1,64));
+    if !(1..=64).contains(&verify_threads){return Err(fail("Verify threads must be auto or an integer from 1 to 64"))}
+    if output.exists(){return Err(fail("Output already exists"))}
+    let h=header(&input)?;
     let pool=hash_pool(hash_threads)?;
     eprintln!("BLAKE3 hash workers: {hash_threads}");
     if h.bits!=16{return Err(fail("Only 16-bit native FLAC input is supported in this release"))}
@@ -464,7 +457,7 @@ fn run_args(mut args:impl Iterator<Item=std::ffi::OsString>)->Result<()>{
     let mut scan=Progress::with_rate("[1/4] Scanning peaks", "S", Some(h.samples),rf_rate);
     // Frame CRCs and sequence checks still run here. The full source MD5
     // is checked on the actual conversion pass, before output publication.
-    let (count,min,max)=parallel::scan_peaks(source,&h,scan_threads,false,|frames|scan.advance(frames))?;
+    let (count,min,max)=parallel::scan_peaks(&input,&h,scan_threads,false,|frames|scan.advance(frames))?;
     if count==0||count%h.channels as u64!=0||(h.samples!=0&&count/h.channels as u64!=h.samples){return Err(fail("Input sample count mismatch"))}
     scan.finish();
     let step=(1i32<<(16-bits)) as f64;
@@ -488,7 +481,7 @@ fn run_args(mut args:impl Iterator<Item=std::ffi::OsString>)->Result<()>{
     let (expected_hash,processed,encoded_count,producer_time,prepare_time,send_wait,receive_wait,encoder_time)=std::thread::scope(|scope|->Result<_>{
         let (tx,rx)=std::sync::mpsc::sync_channel::<Vec<i32>>(QUEUE_DEPTH);
         let channels=h.channels;
-        let input_source=source;
+        let input_path=&input;
         let input_header=&h;
         let hash_pool=pool.as_ref();
         let producer=scope.spawn(move ||->std::result::Result<_,String>{
@@ -498,7 +491,7 @@ fn run_args(mut args:impl Iterator<Item=std::ffi::OsString>)->Result<()>{
                 let mut hash=blake3::Hasher::new();
                 let mut prepare_time=Duration::ZERO;
                 let mut send_wait=Duration::ZERO;
-                let count=parallel::decode_prepared(input_source,input_header,decode_threads,Some(&table),None,|pcm,_|{
+                let count=parallel::decode_prepared(input_path,input_header,decode_threads,Some(&table),None,|pcm,_|{
                     let t=Instant::now();
                     hash_pcm_fast(&mut hash,&pcm,hash_pool);
                     prepare_time+=t.elapsed();
@@ -549,17 +542,19 @@ fn run_args(mut args:impl Iterator<Item=std::ffi::OsString>)->Result<()>{
         producer_time.saturating_sub(prepare_time+send_wait).as_secs_f64(),prepare_time.as_secs_f64(),send_wait.as_secs_f64());
     eprintln!("Consumer: waiting for PCM {:.2}s | FLAC encoder (including worker waits) {:.2}s",
         receive_wait.as_secs_f64(),encoder_time.as_secs_f64());
-    // Release the potentially large input snapshot before output verification.
-    drop(cached);
     drop(reservation);
     metadata::rewrite(&final_path,&h,&desired_metadata,count/h.channels as u64)?;
     let output_header=header(&final_path)?;
-    eprintln!("Verification decoder workers: {}",parallel::worker_count(&output_header,decode_threads));
+    eprintln!("Verification decoder workers: {} (requested {verify_threads})",parallel::worker_count(&output_header,verify_threads));
     let mut verify_progress=Progress::with_rate("[4/4] Verifying output", "S", Some(count/h.channels as u64),rf_rate);
     let mut actual_hash=blake3::Hasher::new();
     let mask=(1i32<<(16-bits))-1;
-    let verified=parallel::decode_prepared(Source::File(&final_path),&output_header,decode_threads,None,Some(mask),|pcm,frames|{
+    let verify_started=Instant::now();
+    let mut verify_hash_time=Duration::ZERO;
+    let (verified,md5_time)=parallel::verify_ordered(&final_path,&output_header,verify_threads,mask,|pcm,frames|{
+        let t=Instant::now();
         hash_pcm_fast(&mut actual_hash,&pcm,pool.as_ref());
+        verify_hash_time+=t.elapsed();
         verify_progress.advance(frames as u64);
         Ok(())
     })?;
@@ -567,6 +562,9 @@ fn run_args(mut args:impl Iterator<Item=std::ffi::OsString>)->Result<()>{
     if actual_hash.finalize()!=expected_hash{return Err(fail("Output PCM hash mismatch"))}
     fs::hard_link(&final_path,&output)?;
     verify_progress.finish();
+    eprintln!("Verification wall time: {:.2}s | BLAKE3 {:.2}s | MD5 {}",
+        verify_started.elapsed().as_secs_f64(),verify_hash_time.as_secs_f64(),
+        md5_time.map(|t|format!("{:.2}s (overlapped)",t.as_secs_f64())).unwrap_or_else(||"native sequential / unavailable".into()));
     eprintln!("Verified quantized PCM: BLAKE3 {}",expected_hash.to_hex());
     let before=fs::metadata(&input)?.len();let after=fs::metadata(&output)?.len();
     println!("Samples per channel: {}; FLAC: {} -> {} bytes ({:.2}% saved)",count/h.channels as u64,before,after,100.0*(1.0-after as f64/before as f64));
