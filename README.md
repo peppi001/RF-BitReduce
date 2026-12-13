@@ -27,3 +27,16 @@ The toolchain aligns libFLAC's C runtime with Rust's static CRT. CI rejects exte
 ### Progress display
 
 The CLI displays four stages: scanning peaks, quantizing and encoding, finalizing FLAC metadata, and verifying the output. Each known-length stage shows a progress bar, percentage, throughput, elapsed time and estimated remaining time for that stage. Sample throughput is in millions of samples per channel per second; finalization uses MB/s. If the input FLAC does not declare a total sample count, scanning reports the number of processed samples and throughput without guessing an ETA. Interactive terminals update in place; redirected logs receive periodic lines. No additional runtime or build dependency is introduced.
+
+### Multithreaded compression (0.1.5)
+
+Compression level 8 uses the built-in libFLAC multithreaded encoder. By default, the thread count is automatically selected from the logical CPUs available to the process (maximum 64). Set `--threads 20`, `--threads 8`, or `--threads 1` for explicit control. The requested count is checked with libFLAC; unsupported threading causes an error rather than silent single-thread fallback. Quantization, sample rate, metadata, and verification are unchanged. Only FLAC encoding is parallelized; peak scanning and final decoding are not. The encoding progress tracks submitted samples and may pause briefly at the end while worker threads finish.
+
+The build uses a pinned upstream libFLAC development revision for native C11 thread support on MSVC. Before compiling locally, fetch the source:
+
+```sh
+git clone https://github.com/xiph/flac.git vendor/flac
+git -C vendor/flac checkout 59fa3402cb19b6b7c85b916f138cfb03c7b27504
+```
+
+GitHub Actions fetches this exact revision automatically on both platforms. No external executable or codec DLL is required at runtime. CI checks that 1-thread and 4-thread encoding produce identical decoded PCM.

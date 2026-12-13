@@ -187,7 +187,7 @@ impl Drop for Encoder {
     fn drop(&mut self) { if !self.0.is_null() { unsafe { flac::FLAC__stream_encoder_delete(self.0); } } }
 }
 impl Encoder {
-    fn new(path:&Path, rate:u32, channels:u32, frames:u64)->Result<Self> {
+    fn new(path:&Path, rate:u32, channels:u32, frames:u64, threads:u32)->Result<Self> {
         let name=path_cstr(path)?;
         unsafe {
             let e=Self(flac::FLAC__stream_encoder_new());
@@ -199,6 +199,13 @@ impl Encoder {
                 || flac::FLAC__stream_encoder_set_sample_rate(e.0,rate)==0
                 || flac::FLAC__stream_encoder_set_total_samples_estimate(e.0,frames)==0 {
                 return Err(fail("Invalid FLAC encoder configuration"));
+            }
+            let thread_status=flac::FLAC__stream_encoder_set_num_threads(e.0,threads);
+            if thread_status!=flac::FLAC__STREAM_ENCODER_SET_NUM_THREADS_OK {
+                return Err(fail(&format!("Could not enable {threads} FLAC encoder threads (status {thread_status})")));
+            }
+            if flac::FLAC__stream_encoder_get_num_threads(e.0)!=threads {
+                return Err(fail("FLAC encoder thread count mismatch"));
             }
             // Permit valid native FLAC rates outside the streamable subset.
             if flac::FLAC__stream_encoder_set_streamable_subset(e.0,0)==0 {
@@ -280,12 +287,17 @@ impl Drop for Temp{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
 fn run()->Result<()>{
     run_args(env::args_os().skip(1))
 }
+fn auto_threads()->u32 {
+    std::thread::available_parallelism().map(|n|n.get().min(64) as u32).unwrap_or(1)
+}
 fn run_args(mut args:impl Iterator<Item=std::ffi::OsString>)->Result<()>{
-    let input=match args.next(){Some(a) if a!="--help" && a!="-h"=>PathBuf::from(a),_=>{println!("Usage: rf-bitreduce INPUT.flac OUTPUT.flac [--bits 6] [--headroom 0.95]");return Ok(())}};
+    let input=match args.next(){Some(a) if a!="--help" && a!="-h"=>PathBuf::from(a),_=>{println!("Usage: rf-bitreduce INPUT.flac OUTPUT.flac [--bits 6] [--headroom 0.95] [--threads auto|1..64]");return Ok(())}};
     let output=PathBuf::from(args.next().ok_or_else(||fail("Missing output path"))?);
     let mut bits=6u32;let mut headroom=0.95f64;
-    while let Some(a)=args.next(){let v=args.next().ok_or_else(||fail("Missing option value"))?;let v=v.to_str().ok_or_else(||fail("Invalid option value"))?;match a.to_str(){Some("--bits")=>bits=v.parse()?,Some("--headroom")=>headroom=v.parse()?,_=>return Err(fail("Unknown option"))}}
+    let mut threads=auto_threads();
+    while let Some(a)=args.next(){let v=args.next().ok_or_else(||fail("Missing option value"))?;let v=v.to_str().ok_or_else(||fail("Invalid option value"))?;match a.to_str(){Some("--bits")=>bits=v.parse()?,Some("--headroom")=>headroom=v.parse()?,Some("--threads")=>threads=if v=="auto"{auto_threads()}else{v.parse()?},_=>return Err(fail("Unknown option"))}}
     if !(2..=15).contains(&bits)|| !headroom.is_finite()||headroom<=0.0||headroom>1.0{return Err(fail("Invalid bits or headroom"))}
+    if !(1..=64).contains(&threads){return Err(fail("Threads must be auto or an integer from 1 to 64"))}
     if output.exists(){return Err(fail("Output already exists"))}
     let h=header(&input)?;
     if h.bits!=16{return Err(fail("Only 16-bit native FLAC input is supported in this release"))}
@@ -308,8 +320,9 @@ fn run_args(mut args:impl Iterator<Item=std::ffi::OsString>)->Result<()>{
     let parent=output.parent().filter(|p|!p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let dir=parent.join(format!(".rf-bitreduce-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos()));
     fs::create_dir(&dir)?;let temp=Temp(dir);let encoded=temp.0.join("encoded.flac");let final_path=temp.0.join("final.flac");
+    eprintln!("FLAC compression level: 8; encoder threads: {threads}");
     let mut encode_progress=Progress::new("[2/4] Quantizing and encoding", "S", Some(count/h.channels as u64));
-    let mut encoder=Encoder::new(&encoded,h.rate,h.channels,count/h.channels as u64)?;
+    let mut encoder=Encoder::new(&encoded,h.rate,h.channels,count/h.channels as u64,threads)?;
     let mut quantized=Vec::new();
     let processed=decode(&input,h.channels,|pcm,frames|{
         quantized.clear();
@@ -346,7 +359,7 @@ mod tests{
         let temp=Temp(dir);
         let path=temp.0.join("RF test - é.flac");
         let pcm:Vec<i32>=(0..20000).map(|i|((i%64)-32)*1024).collect();
-        let mut e=Encoder::new(&path,40000,2,10000).unwrap();
+        let mut e=Encoder::new(&path,40000,2,10000,4).unwrap();
         e.write(&pcm,10000).unwrap();
         e.finish().unwrap();
         let h=header(&path).unwrap();
@@ -369,7 +382,7 @@ mod tests{
         let input=temp.0.join("input.flac");
         let output=temp.0.join("output.flac");
         let pcm:Vec<i32>=(0..100_000).map(|i|((i*7919%24576)-12288)&!15).collect();
-        let mut e=Encoder::new(&encoded,40000,1,pcm.len() as u64).unwrap();
+        let mut e=Encoder::new(&encoded,40000,1,pcm.len() as u64,1).unwrap();
         e.write(&pcm,pcm.len() as u32).unwrap();
         e.finish().unwrap();
         // Install representative RF capture metadata, without quantization tags.
@@ -392,7 +405,7 @@ mod tests{
         writer.flush().unwrap();
         drop(writer);
         let original=fs::read(&input).unwrap();
-        let args=vec![input.clone().into_os_string(),output.clone().into_os_string()];
+        let args=vec![input.clone().into_os_string(),output.clone().into_os_string(),"--threads".into(),"4".into()];
         run_args(args.clone().into_iter()).unwrap();
         assert_eq!(fs::read(&input).unwrap(),original);
         let result=header(&output).unwrap();
@@ -406,6 +419,12 @@ mod tests{
         let gain=0.95*(31744.0/max).min(-32768.0/min);
         let expected:Vec<i32>=pcm.iter().map(|&x|quantize(x as i16,gain,6) as i32).collect();
         assert_eq!(decoded,expected);
+        let single=temp.0.join("single-thread.flac");
+        run_args(vec![input.clone().into_os_string(),single.clone().into_os_string(),"--threads".into(),"1".into()].into_iter()).unwrap();
+        let mut single_pcm=Vec::new();
+        decode(&single,1,|p,_|{single_pcm.extend_from_slice(p);Ok(())}).unwrap();
+        assert_eq!(single_pcm,decoded);
+        eprintln!("Verified identical PCM for single-thread and four-thread compression");
         assert!(fs::metadata(&output).unwrap().len()<original.len() as u64);
         let saved=fs::read(&output).unwrap();
         assert!(run_args(args.into_iter()).is_err());

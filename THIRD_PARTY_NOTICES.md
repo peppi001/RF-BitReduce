@@ -3,7 +3,7 @@
 RF-BitReduce links libFLAC (Xiph.Org Foundation) via libflac-sys (Matthias Geier), both BSD-3-Clause licensed. Source and license texts: https://github.com/xiph/flac and https://github.com/mgeier/libflac-sys.
 
 Copyright (C) 2000-2009 Josh Coalson
-Copyright (C) 2011-2023 Xiph.Org Foundation
+Copyright (C) 2011-2025 Xiph.Org Foundation
 Copyright (c) 2020 Matthias Geier
 
 Redistribution and use in source and binary forms, with or without modification, are permitted provided that the following conditions are met:

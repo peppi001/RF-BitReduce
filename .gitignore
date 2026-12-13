@@ -1,2 +1,4 @@
 /target/
 *.flac
+
+/vendor/flac/

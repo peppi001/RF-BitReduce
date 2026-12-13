@@ -11,6 +11,12 @@ jobs:
     steps:
       - run: apt-get update && apt-get install -y --no-install-recommends build-essential cmake curl ca-certificates git
       - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: xiph/flac
+          ref: 59fa3402cb19b6b7c85b916f138cfb03c7b27504
+          path: vendor/flac
+          persist-credentials: false
       - name: Install Rust
         run: |
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
@@ -38,6 +44,12 @@ jobs:
       CMAKE_POLICY_VERSION_MINIMUM: "3.5"
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: xiph/flac
+          ref: 59fa3402cb19b6b7c85b916f138cfb03c7b27504
+          path: vendor/flac
+          persist-credentials: false
       - name: Build and test
         shell: pwsh
         run: |
