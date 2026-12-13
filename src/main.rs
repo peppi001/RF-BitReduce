@@ -31,6 +31,7 @@ impl Progress {
             label, unit, total: total.filter(|&n| n > 0), done: 0,
             started: now, last: now, terminal: io::stderr().is_terminal(), active: true,
         };
+        if p.terminal { let _ = writeln!(io::stderr().lock(), "{}", p.label); }
         p.render(false);
         p
     }
@@ -53,21 +54,22 @@ impl Progress {
         let status = match self.total {
             Some(total) => {
                 let fraction = (self.done as f64 / total as f64).clamp(0.0, 1.0);
-                let filled = (fraction * 24.0).floor() as usize;
+                let filled = (fraction * 16.0).floor() as usize;
                 let eta = if finished { 0.0 } else if speed > 0.0 {
                     total.saturating_sub(self.done) as f64 / speed
                 } else { f64::NAN };
-                format!("[{}{}] {:6.2}%  ETA {}", "#".repeat(filled), "-".repeat(24-filled), fraction*100.0, clock(eta))
+                format!("[{}{}] {:6.2}%  ETA {}", "#".repeat(filled), "-".repeat(16-filled), fraction*100.0, clock(eta))
             }
             None => format!("{} processed  ETA --:--:--", self.done),
         };
-        let message = format!("{} {} | {:7.2} M{}/s | elapsed {}{}", self.label, status, speed/1_000_000.0, self.unit, clock(elapsed), if finished { " | done" } else { "" });
+        let label = if self.terminal { "" } else { self.label };
+        let message = format!("{}{}{} | {:.2} M{}/s | {}{}", label, if label.is_empty() { "" } else { " " }, status, speed/1_000_000.0, self.unit, clock(elapsed), if finished { " | done" } else { "" });
         let mut out = io::stderr().lock();
         // Ignore display failures; progress is not part of the output data.
         if self.terminal && !finished {
-            let _ = write!(out, "\r{message:<150}");
+            let _ = write!(out, "\r{message}");
         } else if self.terminal {
-            let _ = writeln!(out, "\r{message:<150}");
+            let _ = writeln!(out, "\r{message}");
         } else {
             let _ = writeln!(out, "{message}");
         }
@@ -289,7 +291,7 @@ fn run_args(mut args:impl Iterator<Item=std::ffi::OsString>)->Result<()>{
     if h.bits!=16{return Err(fail("Only 16-bit native FLAC input is supported in this release"))}
     // Validate comments before any expensive processing.
     comments(h.metadata.iter().find(|b|b.0==4).map(|b|b.1.as_slice()),1.0,bits)?;
-    let mut scan=Progress::new("[1/4] Scanning peaks", "samples", Some(h.samples));
+    let mut scan=Progress::new("[1/4] Scanning peaks", "S", Some(h.samples));
     let mut min=0i16;let mut max=0i16;
     let count=decode(&input,h.channels,|pcm,frames|{
         for &x in pcm {let x=x as i16;min=min.min(x);max=max.max(x);}
@@ -306,7 +308,7 @@ fn run_args(mut args:impl Iterator<Item=std::ffi::OsString>)->Result<()>{
     let parent=output.parent().filter(|p|!p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let dir=parent.join(format!(".rf-bitreduce-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos()));
     fs::create_dir(&dir)?;let temp=Temp(dir);let encoded=temp.0.join("encoded.flac");let final_path=temp.0.join("final.flac");
-    let mut encode_progress=Progress::new("[2/4] Quantizing and encoding", "samples", Some(count/h.channels as u64));
+    let mut encode_progress=Progress::new("[2/4] Quantizing and encoding", "S", Some(count/h.channels as u64));
     let mut encoder=Encoder::new(&encoded,h.rate,h.channels,count/h.channels as u64)?;
     let mut quantized=Vec::new();
     let processed=decode(&input,h.channels,|pcm,frames|{
@@ -320,7 +322,7 @@ fn run_args(mut args:impl Iterator<Item=std::ffi::OsString>)->Result<()>{
     encoder.finish()?;
     encode_progress.finish();
     merge_metadata(&encoded,&final_path,&h,gain,bits)?;
-    let mut verify_progress=Progress::new("[4/4] Verifying output", "samples", Some(count/h.channels as u64));
+    let mut verify_progress=Progress::new("[4/4] Verifying output", "S", Some(count/h.channels as u64));
     let verified=decode(&final_path,h.channels,|pcm,frames|{
         let mask=(1i32<<(16-bits))-1;
         if pcm.iter().any(|&x|x&mask!=0){return Err(fail("Invalid output quantization"))}
