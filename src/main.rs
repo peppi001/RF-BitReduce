@@ -395,25 +395,31 @@ impl Drop for Temp{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
 fn run()->Result<()>{
     run_args(env::args_os().skip(1))
 }
-fn auto_threads()->u32 {
-    std::thread::available_parallelism().map(|n|n.get().min(8) as u32).unwrap_or(1)
+fn available_threads()->u32 {
+    std::thread::available_parallelism().map(|n|n.get().min(u32::MAX as usize) as u32).unwrap_or(1)
 }
+// Conversion overlaps encoder and decoder. Share the logical CPU budget
+// instead of hard-coding eight or oversubscribing both pools by default.
+fn auto_threads()->u32 { available_threads().div_ceil(2).clamp(1,64) }
+fn auto_decode_threads()->u32 { (available_threads()/2).clamp(1,64) }
+fn auto_scan_threads()->u32 { available_threads().clamp(1,64) }
 fn run_args(mut args:impl Iterator<Item=std::ffi::OsString>)->Result<()>{
     let total_started=Instant::now();
     let input=match args.next(){
         Some(a) if a=="--benchmark" || a=="benchmark"=>return benchmark::run(args),
         Some(a) if a!="--help" && a!="-h"=>PathBuf::from(a),
-        _=>{println!("Usage: rf-bitreduce INPUT.flac OUTPUT.flac [--bits 6] [--headroom 0.95] [--threads auto|1..64] [--decode-threads auto|1..16] [--rf-rate HZ]\n       rf-bitreduce --benchmark INPUT.flac [--samples 100000000] [--runs 3] [--threads 1,2,4,8,10,16,20] [--bits 6] [--headroom 0.95]");return Ok(())}
+        _=>{println!("Usage: rf-bitreduce INPUT.flac OUTPUT.flac [--bits 6] [--headroom 0.95] [--threads auto|1..64] [--decode-threads auto|1..64] [--scan-threads auto|1..64] [--rf-rate HZ]\n       rf-bitreduce --benchmark INPUT.flac [--samples 100000000] [--runs 3] [--threads 1,2,4,8,10,16,20] [--bits 6] [--headroom 0.95]");return Ok(())}
     };
     let output=PathBuf::from(args.next().ok_or_else(||fail("Missing output path"))?);
     let mut bits=6u32;let mut headroom=0.95f64;
     let mut threads=auto_threads();
-    let mut decode_threads=auto_threads();
+    let mut decode_threads=auto_decode_threads();
+    let mut scan_threads=auto_scan_threads();
     let mut rf_rate_override:Option<f64>=None;
-    while let Some(a)=args.next(){let v=args.next().ok_or_else(||fail("Missing option value"))?;let v=v.to_str().ok_or_else(||fail("Invalid option value"))?;match a.to_str(){Some("--bits")=>bits=v.parse()?,Some("--headroom")=>headroom=v.parse()?,Some("--threads")=>threads=if v=="auto"{auto_threads()}else{v.parse()?},Some("--decode-threads")=>decode_threads=if v=="auto"{auto_threads()}else{v.parse()?},Some("--rf-rate")=>rf_rate_override=Some(v.parse()?),_=>return Err(fail("Unknown option"))}}
+    while let Some(a)=args.next(){let v=args.next().ok_or_else(||fail("Missing option value"))?;let v=v.to_str().ok_or_else(||fail("Invalid option value"))?;match a.to_str(){Some("--bits")=>bits=v.parse()?,Some("--headroom")=>headroom=v.parse()?,Some("--threads")=>threads=if v=="auto"{auto_threads()}else{v.parse()?},Some("--decode-threads")=>decode_threads=if v=="auto"{auto_decode_threads()}else{v.parse()?},Some("--scan-threads")=>scan_threads=if v=="auto"{auto_scan_threads()}else{v.parse()?},Some("--rf-rate")=>rf_rate_override=Some(v.parse()?),_=>return Err(fail("Unknown option"))}}
     if !(2..=15).contains(&bits)|| !headroom.is_finite()||headroom<=0.0||headroom>1.0{return Err(fail("Invalid bits or headroom"))}
     if !(1..=64).contains(&threads){return Err(fail("Threads must be auto or an integer from 1 to 64"))}
-    if !(1..=16).contains(&decode_threads){return Err(fail("Decode threads must be auto or an integer from 1 to 16"))}
+    if !(1..=64).contains(&decode_threads)||!(1..=64).contains(&scan_threads){return Err(fail("Decode and scan threads must be auto or an integer from 1 to 64"))}
     if output.exists(){return Err(fail("Output already exists"))}
     let h=header(&input)?;
     if h.bits!=16{return Err(fail("Only 16-bit native FLAC input is supported in this release"))}
@@ -426,11 +432,12 @@ fn run_args(mut args:impl Iterator<Item=std::ffi::OsString>)->Result<()>{
         None=>eprintln!("RF sample rate unavailable; use --rf-rate HZ for true video time."),
     }
     let actual_decode_threads=parallel::worker_count(&h,decode_threads);
-    eprintln!("Peak scan workers: {}; decoder workers: {actual_decode_threads} (requested {decode_threads})",parallel::peak_workers(&h,decode_threads));
+    eprintln!("Logical CPUs available: {}",available_threads());
+    eprintln!("Peak scan workers: {} (requested {scan_threads}); decoder workers: {actual_decode_threads} (requested {decode_threads})",parallel::peak_workers(&h,scan_threads));
     let mut scan=Progress::with_rate("[1/4] Scanning peaks", "S", Some(h.samples),rf_rate);
     // Frame CRCs and sequence checks still run here. The full source MD5
     // is checked on the actual conversion pass, before output publication.
-    let (count,min,max)=parallel::scan_peaks(&input,&h,decode_threads,false,|frames|scan.advance(frames))?;
+    let (count,min,max)=parallel::scan_peaks(&input,&h,scan_threads,false,|frames|scan.advance(frames))?;
     if count==0||count%h.channels as u64!=0||(h.samples!=0&&count/h.channels as u64!=h.samples){return Err(fail("Input sample count mismatch"))}
     scan.finish();
     let step=(1i32<<(16-bits)) as f64;

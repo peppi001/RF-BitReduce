@@ -1,6 +1,7 @@
 //! Bounded parallel decoding of disjoint, ordered native FLAC sample ranges.
 use super::*;
 use md5::{Digest, Md5};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 // Limit each worker to 32 MiB of decoded PCM (less for the test fixtures).
 #[cfg(not(test))]
@@ -10,6 +11,58 @@ const RANGE_SAMPLES: usize = 262_147;
 
 fn range_frames(channels: u32) -> u64 {
     (RANGE_SAMPLES / channels as usize).max(1) as u64
+}
+
+// Bound aggregate worker PCM+MD5 buffers to roughly 384 MiB as core counts rise.
+fn prepared_frames(channels:u32,workers:u32)->u64 {
+    let budget=384usize*1024*1024;
+    let per_worker=budget/(workers.max(1) as usize)/6;
+    let samples=RANGE_SAMPLES.min(per_worker.max(262_144));
+    (samples/channels as usize).max(1) as u64
+}
+
+// Portable fallback; LLVM can vectorize the independent reductions.
+fn peak_scalar(pcm:&[i32])->(i32,i32){
+    let mut lo=0;let mut hi=0;
+    for &x in pcm{lo=lo.min(x);hi=hi.max(x);}
+    (lo,hi)
+}
+
+#[cfg(target_arch="x86_64")]
+#[target_feature(enable="avx2")]
+unsafe fn peak_avx2(pcm:&[i32])->(i32,i32){
+    use std::arch::x86_64::*;
+    let z=_mm256_setzero_si256();
+    let mut lo0=z;let mut lo1=z;let mut lo2=z;let mut lo3=z;
+    let mut hi0=z;let mut hi1=z;let mut hi2=z;let mut hi3=z;
+    let mut i=0;
+    while i+32<=pcm.len(){
+        let ptr=pcm.as_ptr().add(i);
+        let a=_mm256_loadu_si256(ptr.cast());
+        let b=_mm256_loadu_si256(ptr.add(8).cast());
+        let c=_mm256_loadu_si256(ptr.add(16).cast());
+        let d=_mm256_loadu_si256(ptr.add(24).cast());
+        lo0=_mm256_min_epi32(lo0,a);hi0=_mm256_max_epi32(hi0,a);
+        lo1=_mm256_min_epi32(lo1,b);hi1=_mm256_max_epi32(hi1,b);
+        lo2=_mm256_min_epi32(lo2,c);hi2=_mm256_max_epi32(hi2,c);
+        lo3=_mm256_min_epi32(lo3,d);hi3=_mm256_max_epi32(hi3,d);
+        i+=32;
+    }
+    let lo=_mm256_min_epi32(_mm256_min_epi32(lo0,lo1),_mm256_min_epi32(lo2,lo3));
+    let hi=_mm256_max_epi32(_mm256_max_epi32(hi0,hi1),_mm256_max_epi32(hi2,hi3));
+    let mut lows=[0i32;8];let mut highs=[0i32;8];
+    _mm256_storeu_si256(lows.as_mut_ptr().cast(),lo);
+    _mm256_storeu_si256(highs.as_mut_ptr().cast(),hi);
+    let (tail_lo,tail_hi)=peak_scalar(&pcm[i..]);
+    (tail_lo.min(*lows.iter().min().unwrap()),tail_hi.max(*highs.iter().max().unwrap()))
+}
+
+fn peak_pair(pcm:&[i32])->(i32,i32){
+    #[cfg(target_arch="x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") && pcm.len()>=32 {
+        return unsafe{peak_avx2(pcm)}
+    }
+    peak_scalar(pcm)
 }
 
 pub(super) fn worker_count(h: &Header, requested: u32) -> u32 {
@@ -36,6 +89,8 @@ struct RangeContext<'a> {
     last: bool,
     data: RangeData,
     mode: RangeMode<'a>,
+    progress: Option<&'a AtomicU64>,
+    pending: u64,
     error: Option<String>,
 }
 
@@ -95,14 +150,9 @@ unsafe extern "C" fn write_range(
                 // serial sample-by-sample peak search in the caller.
                 for &plane in planes {
                     let samples=std::slice::from_raw_parts(plane,n);
-                    let mut lo=i32::from(c.data.min);
-                    let mut hi=i32::from(c.data.max);
-                    for &x in samples {
-                        lo=lo.min(x);
-                        hi=hi.max(x);
-                    }
-                    c.data.min=lo as i16;
-                    c.data.max=hi as i16;
+                    let (lo,hi)=peak_pair(samples);
+                    c.data.min=c.data.min.min(lo as i16);
+                    c.data.max=c.data.max.max(hi as i16);
                 }
                 // Prepare the original FLAC MD5 byte stream on each worker;
                 // only the ordered digest update itself must remain serial.
@@ -118,6 +168,13 @@ unsafe extern "C" fn write_range(
             }
         }
         c.next += n as u64;
+        if let Some(progress)=c.progress {
+            c.pending+=n as u64;
+            if c.pending>=262_144 {
+                progress.fetch_add(c.pending,Ordering::Relaxed);
+                c.pending=0;
+            }
+        }
         Ok(())
     }));
     match result {
@@ -142,6 +199,9 @@ unsafe extern "C" fn range_error(
 }
 
 fn decode_range(path: &Path, h: &Header, start: u64, end: u64, mode: RangeMode<'_>) -> Result<RangeData> {
+    decode_range_progress(path,h,start,end,mode,None)
+}
+fn decode_range_progress<'a>(path:&Path,h:&Header,start:u64,end:u64,mode:RangeMode<'a>,progress:Option<&'a AtomicU64>)->Result<RangeData>{
     let name = path_cstr(path)?;
     let expected = usize::try_from((end-start).checked_mul(h.channels as u64).ok_or_else(||fail("Range size overflow"))?)?;
     let mut data=RangeData{pcm:Vec::new(),packed:Vec::new(),min:0,max:0};
@@ -154,7 +214,7 @@ fn decode_range(path: &Path, h: &Header, start: u64, end: u64, mode: RangeMode<'
         RangeMode::Peaks { md5:false } => {}
     }
     let mut context = RangeContext {
-        rate:h.rate, channels:h.channels, next:start, end, last:end==h.samples, data, mode, error:None,
+        rate:h.rate, channels:h.channels, next:start, end, last:end==h.samples, data, mode, progress, pending:0, error:None,
     };
     unsafe {
         let decoder=Decoder(flac::FLAC__stream_decoder_new());
@@ -194,6 +254,9 @@ fn decode_range(path: &Path, h: &Header, start: u64, end: u64, mode: RangeMode<'
         if ok==0 || context.next!=end || !complete {
             return Err(fail(&format!("Incomplete FLAC range {start}..{end}")));
         }
+    }
+    if let Some(progress)=context.progress {
+        progress.fetch_add(context.pending,Ordering::Relaxed);
     }
     Ok(context.data)
 }
@@ -284,7 +347,7 @@ pub(super) fn decode_prepared<F:FnMut(Vec<i32>,u32)->Result<()>>(
     let mut md5=Md5::new();
     let mut count=0u64;
     let mode=RangeMode::Pcm{table,mask,md5:check_md5};
-    ordered_ranges(path,h,workers,range_frames(h.channels),mode,|range,frames|{
+    ordered_ranges(path,h,workers,prepared_frames(h.channels,workers),mode,|range,frames|{
         if check_md5{update_md5(&mut md5,&range.packed);}
         drop(range.packed);
         count+=range.pcm.len() as u64;
@@ -311,8 +374,58 @@ fn peak_range_frames(channels:u32)->u64 {
 
 pub(super) fn peak_workers(h:&Header,requested:u32)->u32 {
     if h.samples==0 || h.channels==0{return 1}
-    let ranges=1+(h.samples-1)/peak_range_frames(h.channels);
+    // Keep at least a million samples per scan worker on real captures.
+    // Tests use smaller ranges to exercise the parallel path.
+    #[cfg(not(test))]
+    let minimum=1_048_576u64;
+    #[cfg(test)]
+    let minimum=65_536u64;
+    let ranges=1+(h.samples-1)/minimum;
     requested.max(1).min(ranges.min(u32::MAX as u64) as u32)
+}
+
+// Peak-only scan: each worker opens the input once and decodes one
+// contiguous range, with a single initial seek. No PCM range allocation,
+// no ordered handoff and no per-chunk reopen. Progress is independent of
+// the order workers finish; it represents total processed video duration.
+fn scan_contiguous<F:FnMut(u64)>(path:&Path,h:&Header,workers:u32,mut progress:F)->Result<(u64,i16,i16)>{
+    let processed=AtomicU64::new(0);
+    std::thread::scope(|scope|->Result<_>{
+        let (tx,rx)=std::sync::mpsc::channel::<std::result::Result<(i16,i16),String>>();
+        let mut jobs=Vec::new();
+        for index in 0..workers {
+            // Balanced exact partition, no gaps/overlaps. STREAMINFO is 36 bits.
+            let start=h.samples*u64::from(index)/u64::from(workers);
+            let end=h.samples*u64::from(index+1)/u64::from(workers);
+            let tx=tx.clone();
+            let counter=&processed;
+            jobs.push(scope.spawn(move || {
+                let r=decode_range_progress(path,h,start,end,RangeMode::Peaks{md5:false},Some(counter))
+                    .map(|r|(r.min,r.max)).map_err(|e|e.to_string());
+                let _=tx.send(r);
+            }));
+        }
+        drop(tx);
+        let mut lo=0i16;let mut hi=0i16;
+        let mut reported=0u64;let mut completed=0u32;
+        let mut error=None;
+        while completed<workers {
+            match rx.recv_timeout(Duration::from_millis(200)){
+                Ok(Ok((a,b)))=>{lo=lo.min(a);hi=hi.max(b);completed+=1;}
+                Ok(Err(e))=>{if error.is_none(){error=Some(e);}completed+=1;}
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)=>{}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected)=>break,
+            }
+            let now=processed.load(Ordering::Relaxed);
+            if now>reported{progress(now-reported);reported=now;}
+        }
+        for job in jobs{job.join().map_err(|_|fail("Peak worker panicked"))?;}
+        let now=processed.load(Ordering::Relaxed);
+        if now>reported{progress(now-reported);}
+        if let Some(e)=error{return Err(fail(&e))}
+        if completed!=workers||now!=h.samples{return Err(fail("Contiguous peak scan sample count mismatch"))}
+        Ok((now*h.channels as u64,lo,hi))
+    })
 }
 
 pub(super) fn scan_peaks<F:FnMut(u64)>(
@@ -323,12 +436,13 @@ pub(super) fn scan_peaks<F:FnMut(u64)>(
     let mut hi=0i16;
     if workers==1 {
         let count=decode(path,h.channels,|pcm,frames|{
-            for &x in pcm {lo=lo.min(x as i16);hi=hi.max(x as i16);}
+            let (a,b)=peak_pair(pcm);lo=lo.min(a as i16);hi=hi.max(b as i16);
             progress(frames as u64);
             Ok(())
         })?;
         return Ok((count,lo,hi))
     }
+    if !verify_md5{return scan_contiguous(path,h,workers,progress)}
     let expected_md5=&h.metadata[0].1[18..34];
     let check_md5=verify_md5&&expected_md5.iter().any(|&b|b!=0);
     let mut md5=Md5::new();
@@ -350,6 +464,15 @@ pub(super) fn scan_peaks<F:FnMut(u64)>(
 mod tests {
     use super::*;
     #[test]
+    fn peak_simd_matches_scalar(){
+        let pcm:Vec<i32>=(0..100_111).map(|i|(((i as i64*7919)%65536) as i32)-32768).collect();
+        for len in [0,1,7,31,32,33,63,64,1000,100_111]{
+            assert_eq!(peak_pair(&pcm[..len]),peak_scalar(&pcm[..len]));
+        }
+        let mut p=vec![7;103];p[101]=-32768;p[102]=32767;
+        assert_eq!(peak_pair(&p),(-32768,32767));
+    }
+    #[test]
     fn unaligned_stereo_ranges_and_full_md5() {
         let dir=env::temp_dir().join(format!("rf-parallel-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
         fs::create_dir(&dir).unwrap();
@@ -368,7 +491,11 @@ mod tests {
         let expected=(frames*2,*pcm.iter().min().unwrap() as i16,*pcm.iter().max().unwrap() as i16);
         assert_eq!(scan_peaks(&path,&h,4,true,|_|{}).unwrap(),expected);
         assert_eq!(scan_peaks(&path,&h,1,true,|_|{}).unwrap(),expected);
-        assert_eq!(scan_peaks(&path,&h,4,false,|_|{}).unwrap(),expected);
+        for threads in [2,3,4,7,16]{
+            let mut progress=0;
+            assert_eq!(scan_peaks(&path,&h,threads,false,|n|progress+=n).unwrap(),expected);
+            assert_eq!(progress,frames);
+        }
         let table=quantization_table(1.7,6);
         let mut transformed=Vec::new();
         decode_prepared(&path,&h,4,Some(&table),None,|p,_|{transformed.extend(p);Ok(())}).unwrap();
