@@ -23,3 +23,7 @@ cargo build --release --target x86_64-pc-windows-msvc
 ```
 
 The toolchain aligns libFLAC's C runtime with Rust's static CRT. CI rejects external codec and Visual C++ redistributable DLL imports before publishing.
+
+### Progress display
+
+The CLI displays four stages: scanning peaks, quantizing and encoding, finalizing FLAC metadata, and verifying the output. Each known-length stage shows a progress bar, percentage, throughput, elapsed time and estimated remaining time for that stage. Sample throughput is in millions of samples per channel per second; finalization uses MB/s. If the input FLAC does not declare a total sample count, scanning reports the number of processed samples and throughput without guessing an ETA. Interactive terminals update in place; redirected logs receive periodic lines. No additional runtime or build dependency is introduced.

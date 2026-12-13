@@ -3,6 +3,86 @@ use std::{env, fs::{self, File}, io::{self, Read, Write, BufReader, BufWriter}, 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 fn fail(s: &str) -> Box<dyn std::error::Error> { io::Error::new(io::ErrorKind::Other,s).into() }
 
+
+use std::io::IsTerminal;
+use std::time::{Duration, Instant};
+
+struct Progress {
+    label: &'static str,
+    unit: &'static str,
+    total: Option<u64>,
+    done: u64,
+    started: Instant,
+    last: Instant,
+    terminal: bool,
+    active: bool,
+}
+
+fn clock(seconds: f64) -> String {
+    if !seconds.is_finite() || seconds < 0.0 { return "--:--:--".into(); }
+    let s = seconds.ceil() as u64;
+    format!("{:02}:{:02}:{:02}", s / 3600, (s / 60) % 60, s % 60)
+}
+
+impl Progress {
+    fn new(label: &'static str, unit: &'static str, total: Option<u64>) -> Self {
+        let now = Instant::now();
+        let mut p = Self {
+            label, unit, total: total.filter(|&n| n > 0), done: 0,
+            started: now, last: now, terminal: io::stderr().is_terminal(), active: true,
+        };
+        p.render(false);
+        p
+    }
+
+    fn advance(&mut self, n: u64) {
+        self.done = self.done.saturating_add(n);
+        let interval = if self.terminal { Duration::from_millis(250) } else { Duration::from_secs(5) };
+        if self.last.elapsed() >= interval { self.render(false); }
+    }
+
+    fn finish(mut self) {
+        self.render(true);
+        self.active = false;
+    }
+
+    fn render(&mut self, finished: bool) {
+        self.last = Instant::now();
+        let elapsed = self.started.elapsed().as_secs_f64();
+        let speed = if elapsed > 0.0 { self.done as f64 / elapsed } else { 0.0 };
+        let status = match self.total {
+            Some(total) => {
+                let fraction = (self.done as f64 / total as f64).clamp(0.0, 1.0);
+                let filled = (fraction * 24.0).floor() as usize;
+                let eta = if finished { 0.0 } else if speed > 0.0 {
+                    total.saturating_sub(self.done) as f64 / speed
+                } else { f64::NAN };
+                format!("[{}{}] {:6.2}%  ETA {}", "#".repeat(filled), "-".repeat(24-filled), fraction*100.0, clock(eta))
+            }
+            None => format!("{} processed  ETA --:--:--", self.done),
+        };
+        let message = format!("{} {} | {:7.2} M{}/s | elapsed {}{}", self.label, status, speed/1_000_000.0, self.unit, clock(elapsed), if finished { " | done" } else { "" });
+        let mut out = io::stderr().lock();
+        // Ignore display failures; progress is not part of the output data.
+        if self.terminal && !finished {
+            let _ = write!(out, "\r{message:<150}");
+        } else if self.terminal {
+            let _ = writeln!(out, "\r{message:<150}");
+        } else {
+            let _ = writeln!(out, "{message}");
+        }
+        let _ = out.flush();
+    }
+}
+
+impl Drop for Progress {
+    fn drop(&mut self) {
+        if self.active && self.terminal {
+            let _ = writeln!(io::stderr().lock());
+        }
+    }
+}
+
 struct Header { rate:u32, channels:u32, bits:u32, samples:u64, metadata:Vec<(u8,Vec<u8>)> }
 fn header(path:&Path)->Result<Header>{
     let mut f=BufReader::new(File::open(path)?);
@@ -180,7 +260,18 @@ fn merge_metadata(encoded:&Path,output:&Path,original:&Header,gain:f64,bits:u32)
     let mut w=BufWriter::new(File::options().write(true).create_new(true).open(output)?);
     w.write_all(b"fLaC")?;
     for (i,(kind,data)) in blocks.iter().enumerate(){block(&mut w,*kind,data,i+1==blocks.len())?;}
-    io::copy(&mut r,&mut w)?;w.flush()?;Ok(())
+    let bytes=fs::metadata(encoded)?.len().saturating_sub(offset);
+    let mut progress=Progress::new("[3/4] Finalizing FLAC", "B", Some(bytes));
+    let mut buffer=vec![0u8;1024*1024];
+    loop {
+        let n=r.read(&mut buffer)?;
+        if n==0 {break}
+        w.write_all(&buffer[..n])?;
+        progress.advance(n as u64);
+    }
+    w.flush()?;
+    progress.finish();
+    Ok(())
 }
 struct Temp(PathBuf);
 impl Drop for Temp{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
@@ -198,10 +289,15 @@ fn run_args(mut args:impl Iterator<Item=std::ffi::OsString>)->Result<()>{
     if h.bits!=16{return Err(fail("Only 16-bit native FLAC input is supported in this release"))}
     // Validate comments before any expensive processing.
     comments(h.metadata.iter().find(|b|b.0==4).map(|b|b.1.as_slice()),1.0,bits)?;
-    eprintln!("Pass 1/2: scanning signal peaks...");
+    let mut scan=Progress::new("[1/4] Scanning peaks", "samples", Some(h.samples));
     let mut min=0i16;let mut max=0i16;
-    let count=decode(&input,h.channels,|pcm,_|{for &x in pcm {let x=x as i16;min=min.min(x);max=max.max(x);}Ok(())})?;
+    let count=decode(&input,h.channels,|pcm,frames|{
+        for &x in pcm {let x=x as i16;min=min.min(x);max=max.max(x);}
+        scan.advance(frames as u64);
+        Ok(())
+    })?;
     if count==0||count%h.channels as u64!=0||(h.samples!=0&&count/h.channels as u64!=h.samples){return Err(fail("Input sample count mismatch"))}
+    scan.finish();
     let step=(1i32<<(16-bits)) as f64;
     let positive=((1i32<<(bits-1))-1) as f64*step;
     let negative=(1i32<<(bits-1)) as f64*step;
@@ -210,24 +306,30 @@ fn run_args(mut args:impl Iterator<Item=std::ffi::OsString>)->Result<()>{
     let parent=output.parent().filter(|p|!p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let dir=parent.join(format!(".rf-bitreduce-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos()));
     fs::create_dir(&dir)?;let temp=Temp(dir);let encoded=temp.0.join("encoded.flac");let final_path=temp.0.join("final.flac");
-    eprintln!("Pass 2/2: quantizing and encoding...");
+    let mut encode_progress=Progress::new("[2/4] Quantizing and encoding", "samples", Some(count/h.channels as u64));
     let mut encoder=Encoder::new(&encoded,h.rate,h.channels,count/h.channels as u64)?;
     let mut quantized=Vec::new();
     let processed=decode(&input,h.channels,|pcm,frames|{
         quantized.clear();
         quantized.extend(pcm.iter().map(|&x|quantize(x as i16,gain,bits) as i32));
-        encoder.write(&quantized,frames)
+        encoder.write(&quantized,frames)?;
+        encode_progress.advance(frames as u64);
+        Ok(())
     })?;
     if processed!=count{return Err(fail("Input sample count changed"))}
     encoder.finish()?;
+    encode_progress.finish();
     merge_metadata(&encoded,&final_path,&h,gain,bits)?;
-    let verified=decode(&final_path,h.channels,|pcm,_|{
+    let mut verify_progress=Progress::new("[4/4] Verifying output", "samples", Some(count/h.channels as u64));
+    let verified=decode(&final_path,h.channels,|pcm,frames|{
         let mask=(1i32<<(16-bits))-1;
         if pcm.iter().any(|&x|x&mask!=0){return Err(fail("Invalid output quantization"))}
+        verify_progress.advance(frames as u64);
         Ok(())
     })?;
     if verified!=count{return Err(fail("Output sample count mismatch"))}
     fs::hard_link(&final_path,&output)?;
+    verify_progress.finish();
     let before=fs::metadata(&input)?.len();let after=fs::metadata(&output)?.len();
     println!("Samples per channel: {}; FLAC: {} -> {} bytes ({:.2}% saved)",count/h.channels as u64,before,after,100.0*(1.0-after as f64/before as f64));Ok(())
 }
@@ -307,6 +409,11 @@ mod tests{
         assert!(run_args(args.into_iter()).is_err());
         assert_eq!(fs::read(&output).unwrap(),saved);
         eprintln!("RF full conversion verified: {} -> {} bytes",original.len(),saved.len());
+    }
+    #[test]
+    fn progress_clock() {
+        assert_eq!(clock(3661.0), "01:01:01");
+        assert_eq!(clock(f64::NAN), "--:--:--");
     }
     #[test]fn levels(){for x in i16::MIN..=i16::MAX{assert_eq!(quantize(x,1.0,6)%1024,0);}}
     #[test]fn endpoints(){assert_eq!(quantize(-32768,1.0,6),-32768);assert_eq!(quantize(32767,1.0,6),31744);}
