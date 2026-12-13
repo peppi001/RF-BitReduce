@@ -26,16 +26,16 @@ struct RangeData {
     max: i16,
 }
 #[derive(Clone, Copy)]
-enum RangeMode { Pcm, Peaks { md5: bool } }
+enum RangeMode<'a> { Pcm { table: Option<&'a [i32]>, mask: Option<i32>, md5: bool }, Peaks { md5: bool } }
 
-struct RangeContext {
+struct RangeContext<'a> {
     rate: u32,
     channels: u32,
     next: u64,
     end: u64,
     last: bool,
     data: RangeData,
-    mode: RangeMode,
+    mode: RangeMode<'a>,
     error: Option<String>,
 }
 
@@ -45,7 +45,7 @@ unsafe extern "C" fn write_range(
     planes: *const *const i32,
     user: *mut c_void,
 ) -> flac::FLAC__StreamDecoderWriteStatus {
-    let c = &mut *user.cast::<RangeContext>();
+    let c = &mut *user.cast::<RangeContext<'_>>();
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
         // seek_absolute may deliver a partial first frame. Its callback header
         // is authoritative, not stream_decoder_get_blocksize().
@@ -65,12 +65,28 @@ unsafe extern "C" fn write_range(
         let channels = c.channels as usize;
         let planes = std::slice::from_raw_parts(planes, channels);
         match c.mode {
-            RangeMode::Pcm => {
+            RangeMode::Pcm { table, mask, md5 } => {
                 if channels == 1 {
-                    c.data.pcm.extend_from_slice(std::slice::from_raw_parts(planes[0], n));
+                    let samples=std::slice::from_raw_parts(planes[0],n);
+                    if let Some(mask)=mask {
+                        if samples.iter().any(|&x|x&mask!=0){return Err(fail("Invalid output quantization"))}
+                    }
+                    if md5 {
+                        c.data.packed.extend(samples.iter().map(|&x|(x as i16).to_le()));
+                    }
+                    if let Some(table)=table {
+                        c.data.pcm.extend(samples.iter().map(|&x|table[x as u16 as usize]));
+                    } else {
+                        c.data.pcm.extend_from_slice(samples);
+                    }
                 } else {
                     for i in 0..n {
-                        for &plane in planes { c.data.pcm.push(*plane.add(i)); }
+                        for &plane in planes {
+                            let x=*plane.add(i);
+                            if mask.is_some_and(|m|x&m!=0){return Err(fail("Invalid output quantization"))}
+                            if md5 {c.data.packed.push((x as i16).to_le());}
+                            c.data.pcm.push(if let Some(table)=table{table[x as u16 as usize]}else{x});
+                        }
                     }
                 }
             }
@@ -122,15 +138,18 @@ unsafe extern "C" fn range_error(
     status: flac::FLAC__StreamDecoderErrorStatus,
     user: *mut c_void,
 ) {
-    (*user.cast::<RangeContext>()).error = Some(format!("FLAC range decoder error: {status:?}"));
+    (*user.cast::<RangeContext<'_>>()).error = Some(format!("FLAC range decoder error: {status:?}"));
 }
 
-fn decode_range(path: &Path, h: &Header, start: u64, end: u64, mode: RangeMode) -> Result<RangeData> {
+fn decode_range(path: &Path, h: &Header, start: u64, end: u64, mode: RangeMode<'_>) -> Result<RangeData> {
     let name = path_cstr(path)?;
     let expected = usize::try_from((end-start).checked_mul(h.channels as u64).ok_or_else(||fail("Range size overflow"))?)?;
     let mut data=RangeData{pcm:Vec::new(),packed:Vec::new(),min:0,max:0};
     match mode {
-        RangeMode::Pcm => data.pcm.try_reserve_exact(expected).map_err(|_|fail("Could not allocate FLAC range buffer"))?,
+        RangeMode::Pcm {md5,..} => {
+            data.pcm.try_reserve_exact(expected).map_err(|_|fail("Could not allocate FLAC range buffer"))?;
+            if md5 {data.packed.try_reserve_exact(expected).map_err(|_|fail("Could not allocate FLAC MD5 buffer"))?;}
+        }
         RangeMode::Peaks { md5:true } => data.packed.try_reserve_exact(expected).map_err(|_|fail("Could not allocate peak MD5 buffer"))?,
         RangeMode::Peaks { md5:false } => {}
     }
@@ -147,7 +166,7 @@ fn decode_range(path: &Path, h: &Header, start: u64, end: u64, mode: RangeMode) 
         }
         let status=flac::FLAC__stream_decoder_init_file(
             decoder.0,name.as_ptr(),Some(write_range),None,Some(range_error),
-            (&mut context as *mut RangeContext).cast());
+            (&mut context as *mut RangeContext<'_>).cast());
         if status!=flac::FLAC__STREAM_DECODER_INIT_STATUS_OK {
             return Err(fail(&format!("Range decoder initialization failed: {status:?}")));
         }
@@ -168,7 +187,7 @@ fn decode_range(path: &Path, h: &Header, start: u64, end: u64, mode: RangeMode) 
         let ok=flac::FLAC__stream_decoder_finish(decoder.0);
         if let Some(error)=context.error { return Err(fail(&error)); }
         let complete=match mode {
-            RangeMode::Pcm=>context.data.pcm.len()==expected,
+            RangeMode::Pcm {md5,..}=>context.data.pcm.len()==expected&&(!md5||context.data.packed.len()==expected),
             RangeMode::Peaks {md5:true}=>context.data.packed.len()==expected,
             RangeMode::Peaks {md5:false}=>true,
         };
@@ -179,55 +198,109 @@ fn decode_range(path: &Path, h: &Header, start: u64, end: u64, mode: RangeMode) 
     Ok(context.data)
 }
 
-pub(super) fn decode_ordered<F:FnMut(&[i32],u32)->Result<()>>(
-    path:&Path, h:&Header, requested:u32, mut callback:F,
-)->Result<u64>{
-    let workers=worker_count(h,requested);
-    if workers==1 { return decode(path,h.channels,callback); }
-    let expected_md5:&[u8]=&h.metadata[0].1[18..34];
-    let check_md5=expected_md5.iter().any(|&b|b!=0);
-    let mut md5=Md5::new();
-    let mut bytes=Vec::new();
-    let chunk=range_frames(h.channels);
-    let mut start=0u64;
-    let mut count=0u64;
-    let channels=h.channels as usize;
-    // Process waves of disjoint ranges. At most one range buffer per worker
-    // is outstanding. Workers decode concurrently; the caller sees PCM
-    // strictly in file order, regardless of completion order.
-    while start<h.samples {
-        std::thread::scope(|scope|->Result<()>{
-            let mut jobs=Vec::new();
-            for _ in 0..workers {
-                if start>=h.samples {break}
-                let begin=start;
-                let end=begin.saturating_add(chunk).min(h.samples);
-                start=end;
-                jobs.push(scope.spawn(move ||decode_range(path,h,begin,end,RangeMode::Pcm).map_err(|e|e.to_string())));
+// Persistent workers process interleaved range indices. Each worker may
+// hold one completed range or decode the next one; zero-capacity handoffs
+// bound memory and eliminate the barrier between waves. Consume in order.
+fn ordered_ranges<F:FnMut(RangeData,u64)->Result<()>>(
+    path:&Path,h:&Header,workers:u32,chunk:u64,mode:RangeMode<'_>,mut consume:F,
+)->Result<()> {
+    let ranges=1+(h.samples-1)/chunk;
+    std::thread::scope(|scope|->Result<()>{
+        let mut receivers=Vec::new();
+        let mut jobs=Vec::new();
+        for worker in 0..workers {
+            let (tx,rx)=std::sync::mpsc::sync_channel::<std::result::Result<RangeData,String>>(0);
+            receivers.push(rx);
+            jobs.push(scope.spawn(move || {
+                let mut index=u64::from(worker);
+                while index<ranges {
+                    let begin=index*chunk;
+                    let end=begin.saturating_add(chunk).min(h.samples);
+                    let result=decode_range(path,h,begin,end,mode).map_err(|e|e.to_string());
+                    let failed=result.is_err();
+                    if tx.send(result).is_err()||failed{break}
+                    index+=u64::from(workers);
+                }
+            }));
+        }
+        let result=(||->Result<()>{
+            for index in 0..ranges {
+                let range=receivers[(index%u64::from(workers)) as usize].recv()
+                    .map_err(|_|fail("FLAC range worker stopped"))?.map_err(|e|fail(&e))?;
+                let frames=(h.samples-index*chunk).min(chunk);
+                consume(range,frames)?;
             }
-            // Smaller ordered batches limit MD5 scratch and allow the
-            // conversion pipeline to feed the encoder before a wave finishes.
-            for job in jobs {
-                let pcm=job.join().map_err(|_|fail("FLAC range worker panicked"))?.map_err(|e|fail(&e))?.pcm;
-                for part in pcm.chunks(1_048_576*channels) {
-                    if check_md5 {
-                        bytes.clear();
-                        bytes.reserve(part.len()*2);
-                        for &x in part {bytes.extend_from_slice(&(x as i16).to_le_bytes());}
-                        md5.update(&bytes);
-                    }
-                    callback(part,(part.len()/channels) as u32)?;
-                    count+=part.len() as u64;
+            Ok(())
+        })();
+        // Cancel blocked sends before joining, including on consumer error.
+        drop(receivers);
+        for job in jobs {
+            job.join().map_err(|_|fail("FLAC range worker panicked"))?;
+        }
+        result
+    })
+}
+
+fn update_md5(md5:&mut Md5,packed:&[i16]) {
+    // All values were explicitly converted to LE by the worker.
+    let bytes=unsafe{std::slice::from_raw_parts(packed.as_ptr().cast::<u8>(),std::mem::size_of_val(packed))};
+    md5.update(bytes);
+}
+
+// Apply the LUT or validate quantization on the same worker that decodes
+// the range. Return owned PCM to avoid copying it into another batch.
+pub(super) fn decode_prepared<F:FnMut(Vec<i32>,u32)->Result<()>>(
+    path:&Path,h:&Header,requested:u32,table:Option<&[i32]>,mask:Option<i32>,mut callback:F,
+)->Result<u64>{
+    if table.is_some_and(|t|t.len()!=65536){return Err(fail("Invalid quantization table"))}
+    let workers=worker_count(h,requested);
+    let channels=h.channels as usize;
+    if workers==1 {
+        // Native sequential decoder retains full STREAMINFO MD5 verification.
+        let batch_size=1_048_576*channels;
+        let mut batch=Vec::with_capacity(batch_size);
+        let count=decode(path,h.channels,|pcm,_|{
+            if let Some(mask)=mask {
+                if pcm.iter().any(|&x|x&mask!=0){return Err(fail("Invalid output quantization"))}
+            }
+            let mut remaining=pcm;
+            while !remaining.is_empty(){
+                let n=(batch_size-batch.len()).min(remaining.len());
+                if let Some(table)=table {
+                    batch.extend(remaining[..n].iter().map(|&x|table[x as u16 as usize]));
+                }else{batch.extend_from_slice(&remaining[..n]);}
+                remaining=&remaining[n..];
+                if batch.len()==batch_size{
+                    callback(std::mem::replace(&mut batch,Vec::with_capacity(batch_size)),1_048_576)?;
                 }
             }
             Ok(())
         })?;
+        if !batch.is_empty(){let frames=(batch.len()/channels) as u32;callback(batch,frames)?;}
+        return Ok(count)
     }
-    if count!=h.samples*h.channels as u64 {return Err(fail("Parallel FLAC sample count mismatch"))}
-    if check_md5 && &md5.finalize()[..]!=expected_md5 {
-        return Err(fail("Parallel FLAC full-stream MD5 mismatch"));
-    }
+    let expected_md5=&h.metadata[0].1[18..34];
+    let check_md5=expected_md5.iter().any(|&b|b!=0);
+    let mut md5=Md5::new();
+    let mut count=0u64;
+    let mode=RangeMode::Pcm{table,mask,md5:check_md5};
+    ordered_ranges(path,h,workers,range_frames(h.channels),mode,|range,frames|{
+        if check_md5{update_md5(&mut md5,&range.packed);}
+        drop(range.packed);
+        count+=range.pcm.len() as u64;
+        callback(range.pcm,frames as u32)?;
+        Ok(())
+    })?;
+    if count!=h.samples*h.channels as u64{return Err(fail("Parallel FLAC sample count mismatch"))}
+    if check_md5 && &md5.finalize()[..]!=expected_md5{return Err(fail("Parallel FLAC full-stream MD5 mismatch"))}
     Ok(count)
+}
+
+#[cfg(test)]
+fn decode_ordered<F:FnMut(&[i32],u32)->Result<()>>(
+    path:&Path,h:&Header,requested:u32,mut callback:F,
+)->Result<u64>{
+    decode_prepared(path,h,requested,None,None,|pcm,frames|callback(&pcm,frames))
 }
 
 // A peak-only worker can use twice the previous sample range while retaining
@@ -243,7 +316,7 @@ pub(super) fn peak_workers(h:&Header,requested:u32)->u32 {
 }
 
 pub(super) fn scan_peaks<F:FnMut(u64)>(
-    path:&Path,h:&Header,requested:u32,mut progress:F,
+    path:&Path,h:&Header,requested:u32,verify_md5:bool,mut progress:F,
 )->Result<(u64,i16,i16)> {
     let workers=peak_workers(h,requested);
     let mut lo=0i16;
@@ -257,37 +330,17 @@ pub(super) fn scan_peaks<F:FnMut(u64)>(
         return Ok((count,lo,hi))
     }
     let expected_md5=&h.metadata[0].1[18..34];
-    let check_md5=expected_md5.iter().any(|&b|b!=0);
+    let check_md5=verify_md5&&expected_md5.iter().any(|&b|b!=0);
     let mut md5=Md5::new();
-    let chunk=peak_range_frames(h.channels);
-    let mut start=0u64;
     let mut count=0u64;
-    while start<h.samples {
-        std::thread::scope(|scope|->Result<()>{
-            let mut jobs=Vec::new();
-            for _ in 0..workers {
-                if start>=h.samples{break}
-                let begin=start;
-                let end=begin.saturating_add(chunk).min(h.samples);
-                start=end;
-                jobs.push((end-begin,scope.spawn(move ||decode_range(path,h,begin,end,RangeMode::Peaks{md5:check_md5}).map_err(|e|e.to_string()))));
-            }
-            for (frames,job) in jobs {
-                let range=job.join().map_err(|_|fail("Peak worker panicked"))?.map_err(|e|fail(&e))?;
-                lo=lo.min(range.min);
-                hi=hi.max(range.max);
-                if check_md5 {
-                    // Packed i16 values were explicitly converted to LE by
-                    // the worker. i16 has no padding; all bytes are initialized.
-                    let bytes=unsafe{std::slice::from_raw_parts(range.packed.as_ptr().cast::<u8>(),std::mem::size_of_val(range.packed.as_slice()))};
-                    md5.update(bytes);
-                }
-                count+=frames*h.channels as u64;
-                progress(frames);
-            }
-            Ok(())
-        })?;
-    }
+    ordered_ranges(path,h,workers,peak_range_frames(h.channels),RangeMode::Peaks{md5:check_md5},|range,frames|{
+        lo=lo.min(range.min);
+        hi=hi.max(range.max);
+        if check_md5{update_md5(&mut md5,&range.packed);}
+        count+=frames*h.channels as u64;
+        progress(frames);
+        Ok(())
+    })?;
     if count!=h.samples*h.channels as u64{return Err(fail("Peak scan sample count mismatch"))}
     if check_md5 && &md5.finalize()[..]!=expected_md5{return Err(fail("Peak scan full-stream MD5 mismatch"))}
     Ok((count,lo,hi))
@@ -313,11 +366,19 @@ mod tests {
         assert_eq!(decode_ordered(&path,&h,4,|p,_|{got.extend_from_slice(p);Ok(())}).unwrap(),frames*2);
         assert_eq!(got,pcm);
         let expected=(frames*2,*pcm.iter().min().unwrap() as i16,*pcm.iter().max().unwrap() as i16);
-        assert_eq!(scan_peaks(&path,&h,4,|_|{}).unwrap(),expected);
-        assert_eq!(scan_peaks(&path,&h,1,|_|{}).unwrap(),expected);
+        assert_eq!(scan_peaks(&path,&h,4,true,|_|{}).unwrap(),expected);
+        assert_eq!(scan_peaks(&path,&h,1,true,|_|{}).unwrap(),expected);
+        assert_eq!(scan_peaks(&path,&h,4,false,|_|{}).unwrap(),expected);
+        let table=quantization_table(1.7,6);
+        let mut transformed=Vec::new();
+        decode_prepared(&path,&h,4,Some(&table),None,|p,_|{transformed.extend(p);Ok(())}).unwrap();
+        assert_eq!(transformed,pcm.iter().map(|&x|table[x as u16 as usize]).collect::<Vec<_>>());
+        assert!(decode_prepared(&path,&h,4,None,Some(1023),|_,_|Ok(())).is_err());
         let mut bad=h;
         bad.metadata[0].1[18]^=1;
         assert!(decode_ordered(&path,&bad,4,|_,_|Ok(())).is_err());
-        assert!(scan_peaks(&path,&bad,4,|_|{}).is_err());
+        assert!(scan_peaks(&path,&bad,4,true,|_|{}).is_err());
+        assert!(scan_peaks(&path,&bad,4,false,|_|{}).is_ok());
+        assert!(decode_prepared(&path,&bad,4,Some(&table),None,|_,_|Ok(())).is_err());
     }
 }

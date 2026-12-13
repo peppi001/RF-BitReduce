@@ -399,6 +399,7 @@ fn auto_threads()->u32 {
     std::thread::available_parallelism().map(|n|n.get().min(8) as u32).unwrap_or(1)
 }
 fn run_args(mut args:impl Iterator<Item=std::ffi::OsString>)->Result<()>{
+    let total_started=Instant::now();
     let input=match args.next(){
         Some(a) if a=="--benchmark" || a=="benchmark"=>return benchmark::run(args),
         Some(a) if a!="--help" && a!="-h"=>PathBuf::from(a),
@@ -427,7 +428,9 @@ fn run_args(mut args:impl Iterator<Item=std::ffi::OsString>)->Result<()>{
     let actual_decode_threads=parallel::worker_count(&h,decode_threads);
     eprintln!("Peak scan workers: {}; decoder workers: {actual_decode_threads} (requested {decode_threads})",parallel::peak_workers(&h,decode_threads));
     let mut scan=Progress::with_rate("[1/4] Scanning peaks", "S", Some(h.samples),rf_rate);
-    let (count,min,max)=parallel::scan_peaks(&input,&h,decode_threads,|frames|scan.advance(frames))?;
+    // Frame CRCs and sequence checks still run here. The full source MD5
+    // is checked on the actual conversion pass, before output publication.
+    let (count,min,max)=parallel::scan_peaks(&input,&h,decode_threads,false,|frames|scan.advance(frames))?;
     if count==0||count%h.channels as u64!=0||(h.samples!=0&&count/h.channels as u64!=h.samples){return Err(fail("Input sample count mismatch"))}
     scan.finish();
     let step=(1i32<<(16-bits)) as f64;
@@ -444,11 +447,10 @@ fn run_args(mut args:impl Iterator<Item=std::ffi::OsString>)->Result<()>{
     let mut encode_progress=Progress::with_rate("[2/4] Quantizing and encoding", "S", Some(count/h.channels as u64),rf_rate);
     let mut encoder=Encoder::new_padded(&final_path,h.rate,h.channels,count/h.channels as u64,threads,&mut reservation)?;
     let started=Instant::now();
-    // MISRC-GUI uses 1,048,576 frames per writer submission.
-    // Keep eight batches queued at most; no unbounded buffering.
+    // Workers now return owned, already quantized PCM. Limit the handoff
+    // queue to two ranges; the encoder still submits million-frame blocks.
     const BATCH_FRAMES:usize=1_048_576;
-    const QUEUE_DEPTH:usize=8;
-    let batch_samples=BATCH_FRAMES*h.channels as usize;
+    const QUEUE_DEPTH:usize=2;
     let (expected_hash,processed,encoded_count,producer_time,prepare_time,send_wait,receive_wait,encoder_time)=std::thread::scope(|scope|->Result<_>{
         let (tx,rx)=std::sync::mpsc::sync_channel::<Vec<i32>>(QUEUE_DEPTH);
         let channels=h.channels;
@@ -458,35 +460,18 @@ fn run_args(mut args:impl Iterator<Item=std::ffi::OsString>)->Result<()>{
             let result=(||->Result<_>{
                 let start=Instant::now();
                 let table=quantization_table(gain,bits);
-                let mut batch=Vec::with_capacity(batch_samples);
                 let mut hash=blake3::Hasher::new();
                 let mut prepare_time=Duration::ZERO;
                 let mut send_wait=Duration::ZERO;
-                let count=parallel::decode_ordered(input_path,input_header,decode_threads,|pcm,_|{
-                    let mut remaining=pcm;
-                    while !remaining.is_empty(){
-                        let t=Instant::now();
-                        let n=(batch_samples-batch.len()).min(remaining.len());
-                        batch.extend(remaining[..n].iter().map(|&x|table[x as u16 as usize]));
-                        remaining=&remaining[n..];
-                        if batch.len()==batch_samples {
-                            hash_pcm(&mut hash,&batch);
-                            prepare_time+=t.elapsed();
-                            let t=Instant::now();
-                            tx.send(std::mem::replace(&mut batch,Vec::with_capacity(batch_samples))).map_err(|_|fail("Encoder stopped receiving PCM"))?;
-                            send_wait+=t.elapsed();
-                        } else {prepare_time+=t.elapsed();}
-                    }
-                    Ok(())
-                })?;
-                if !batch.is_empty(){
+                let count=parallel::decode_prepared(input_path,input_header,decode_threads,Some(&table),None,|pcm,_|{
                     let t=Instant::now();
-                    hash_pcm(&mut hash,&batch);
+                    hash_pcm(&mut hash,&pcm);
                     prepare_time+=t.elapsed();
                     let t=Instant::now();
-                    tx.send(batch).map_err(|_|fail("Encoder stopped receiving PCM"))?;
+                    tx.send(pcm).map_err(|_|fail("Encoder stopped receiving PCM"))?;
                     send_wait+=t.elapsed();
-                }
+                    Ok(())
+                })?;
                 Ok((hash.finalize(),count,start.elapsed(),prepare_time,send_wait))
             })();
             result.map_err(|e|e.to_string())
@@ -501,12 +486,14 @@ fn run_args(mut args:impl Iterator<Item=std::ffi::OsString>)->Result<()>{
                 receive_wait+=t.elapsed();
                 let batch=match next {Ok(batch)=>batch,Err(_)=>break};
                 if batch.len()%channels as usize!=0{return Err(fail("Incomplete PCM frame"))}
-                let frames=(batch.len()/channels as usize) as u32;
-                let t=Instant::now();
-                encoder.write(&batch,frames)?;
-                encoder_time+=t.elapsed();
-                encoded_count+=batch.len() as u64;
-                encode_progress.advance(frames as u64);
+                for part in batch.chunks(BATCH_FRAMES*channels as usize){
+                    let frames=(part.len()/channels as usize) as u32;
+                    let t=Instant::now();
+                    encoder.write(part,frames)?;
+                    encoder_time+=t.elapsed();
+                    encoded_count+=part.len() as u64;
+                    encode_progress.advance(frames as u64);
+                }
             }
             Ok(())
         })();
@@ -523,7 +510,7 @@ fn run_args(mut args:impl Iterator<Item=std::ffi::OsString>)->Result<()>{
     if processed!=count||encoded_count!=count{return Err(fail("Input or encoded sample count changed"))}
     encode_progress.finish();
     eprintln!("Encoding wall time: {:.2}s",started.elapsed().as_secs_f64());
-    eprintln!("Producer: decode/other {:.2}s | quantize+hash {:.2}s | queue wait {:.2}s",
+    eprintln!("Producer: decode+quantize+MD5/other {:.2}s | BLAKE3 {:.2}s | queue wait {:.2}s",
         producer_time.saturating_sub(prepare_time+send_wait).as_secs_f64(),prepare_time.as_secs_f64(),send_wait.as_secs_f64());
     eprintln!("Consumer: waiting for PCM {:.2}s | FLAC encoder (including worker waits) {:.2}s",
         receive_wait.as_secs_f64(),encoder_time.as_secs_f64());
@@ -533,10 +520,9 @@ fn run_args(mut args:impl Iterator<Item=std::ffi::OsString>)->Result<()>{
     eprintln!("Verification decoder workers: {}",parallel::worker_count(&output_header,decode_threads));
     let mut verify_progress=Progress::with_rate("[4/4] Verifying output", "S", Some(count/h.channels as u64),rf_rate);
     let mut actual_hash=blake3::Hasher::new();
-    let verified=parallel::decode_ordered(&final_path,&output_header,decode_threads,|pcm,frames|{
-        let mask=(1i32<<(16-bits))-1;
-        if pcm.iter().any(|&x|x&mask!=0){return Err(fail("Invalid output quantization"))}
-        hash_pcm(&mut actual_hash,pcm);
+    let mask=(1i32<<(16-bits))-1;
+    let verified=parallel::decode_prepared(&final_path,&output_header,decode_threads,None,Some(mask),|pcm,frames|{
+        hash_pcm(&mut actual_hash,&pcm);
         verify_progress.advance(frames as u64);
         Ok(())
     })?;
@@ -546,7 +532,12 @@ fn run_args(mut args:impl Iterator<Item=std::ffi::OsString>)->Result<()>{
     verify_progress.finish();
     eprintln!("Verified quantized PCM: BLAKE3 {}",expected_hash.to_hex());
     let before=fs::metadata(&input)?.len();let after=fs::metadata(&output)?.len();
-    println!("Samples per channel: {}; FLAC: {} -> {} bytes ({:.2}% saved)",count/h.channels as u64,before,after,100.0*(1.0-after as f64/before as f64));Ok(())
+    println!("Samples per channel: {}; FLAC: {} -> {} bytes ({:.2}% saved)",count/h.channels as u64,before,after,100.0*(1.0-after as f64/before as f64));
+    let seconds=total_started.elapsed().as_secs_f64();
+    if let Some(rate)=rf_rate {
+        println!("Total conversion: {:.2}s | {:.2}x realtime (all stages)",seconds,count as f64/h.channels as f64/rate/seconds.max(1e-9));
+    }else{println!("Total conversion: {:.2}s",seconds);}
+    Ok(())
 }
 fn main(){if let Err(e)=run(){eprintln!("Error: {e}");std::process::exit(1)}}
 #[cfg(test)]
