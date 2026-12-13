@@ -227,9 +227,15 @@ impl Encoder {
         }
     }
     fn write(&mut self, pcm:&[i32], frames:u32)->Result<()> {
-        if unsafe{flac::FLAC__stream_encoder_process_interleaved(self.0,pcm.as_ptr(),frames)}==0 {
-            return Err(fail("FLAC encoding failed"));
-        }
+        let ok=unsafe{
+            if pcm.len()==frames as usize {
+                let plane=[pcm.as_ptr()];
+                flac::FLAC__stream_encoder_process(self.0,plane.as_ptr(),frames)
+            } else {
+                flac::FLAC__stream_encoder_process_interleaved(self.0,pcm.as_ptr(),frames)
+            }
+        };
+        if ok==0 {return Err(fail("FLAC encoding failed"));}
         Ok(())
     }
     fn finish(self)->Result<()> {
@@ -347,34 +353,89 @@ fn run_args(mut args:impl Iterator<Item=std::ffi::OsString>)->Result<()>{
     eprintln!("FLAC compression level: 8; encoder threads: {threads}");
     let mut encode_progress=Progress::new("[2/4] Quantizing and encoding", "S", Some(count/h.channels as u64));
     let mut encoder=Encoder::new(&encoded,h.rate,h.channels,count/h.channels as u64,threads)?;
-    let table=quantization_table(gain,bits);
-    let mut quantized=Vec::new();
-    let mut expected_hash=blake3::Hasher::new();
     let started=Instant::now();
-    let mut prepare_time=Duration::ZERO;
-    let mut encoder_time=Duration::ZERO;
-    let processed=decode(&input,h.channels,|pcm,frames|{
+    // MISRC-GUI uses 1,048,576 frames per writer submission.
+    // Keep eight batches queued at most; no unbounded buffering.
+    const BATCH_FRAMES:usize=1_048_576;
+    const QUEUE_DEPTH:usize=8;
+    let batch_samples=BATCH_FRAMES*h.channels as usize;
+    let (expected_hash,processed,encoded_count,producer_time,prepare_time,send_wait,receive_wait,encoder_time)=std::thread::scope(|scope|->Result<_>{
+        let (tx,rx)=std::sync::mpsc::sync_channel::<Vec<i32>>(QUEUE_DEPTH);
+        let channels=h.channels;
+        let input_path=&input;
+        let producer=scope.spawn(move ||->std::result::Result<_,String>{
+            let result=(||->Result<_>{
+                let start=Instant::now();
+                let table=quantization_table(gain,bits);
+                let mut batch=Vec::with_capacity(batch_samples);
+                let mut hash=blake3::Hasher::new();
+                let mut prepare_time=Duration::ZERO;
+                let mut send_wait=Duration::ZERO;
+                let count=decode(input_path,channels,|pcm,_|{
+                    let mut remaining=pcm;
+                    while !remaining.is_empty(){
+                        let t=Instant::now();
+                        let n=(batch_samples-batch.len()).min(remaining.len());
+                        batch.extend(remaining[..n].iter().map(|&x|table[x as u16 as usize]));
+                        remaining=&remaining[n..];
+                        if batch.len()==batch_samples {
+                            hash_pcm(&mut hash,&batch);
+                            prepare_time+=t.elapsed();
+                            let t=Instant::now();
+                            tx.send(std::mem::replace(&mut batch,Vec::with_capacity(batch_samples))).map_err(|_|fail("Encoder stopped receiving PCM"))?;
+                            send_wait+=t.elapsed();
+                        } else {prepare_time+=t.elapsed();}
+                    }
+                    Ok(())
+                })?;
+                if !batch.is_empty(){
+                    let t=Instant::now();
+                    hash_pcm(&mut hash,&batch);
+                    prepare_time+=t.elapsed();
+                    let t=Instant::now();
+                    tx.send(batch).map_err(|_|fail("Encoder stopped receiving PCM"))?;
+                    send_wait+=t.elapsed();
+                }
+                Ok((hash.finalize(),count,start.elapsed(),prepare_time,send_wait))
+            })();
+            result.map_err(|e|e.to_string())
+        });
+        let mut receive_wait=Duration::ZERO;
+        let mut encoder_time=Duration::ZERO;
+        let mut encoded_count=0u64;
+        let consumer=(||->Result<()>{
+            loop {
+                let t=Instant::now();
+                let next=rx.recv();
+                receive_wait+=t.elapsed();
+                let batch=match next {Ok(batch)=>batch,Err(_)=>break};
+                if batch.len()%channels as usize!=0{return Err(fail("Incomplete PCM frame"))}
+                let frames=(batch.len()/channels as usize) as u32;
+                let t=Instant::now();
+                encoder.write(&batch,frames)?;
+                encoder_time+=t.elapsed();
+                encoded_count+=batch.len() as u64;
+                encode_progress.advance(frames as u64);
+            }
+            Ok(())
+        })();
+        // On encoder failure unblock a producer waiting on a full queue.
+        drop(rx);
+        let produced=producer.join().map_err(|_|fail("PCM producer panicked"))?;
+        consumer?;
+        let (hash,processed,producer_time,prepare_time,send_wait)=produced.map_err(|e|fail(&e))?;
         let t=Instant::now();
-        quantized.clear();
-        quantized.extend(pcm.iter().map(|&x|table[x as u16 as usize]));
-        hash_pcm(&mut expected_hash,&quantized);
-        prepare_time+=t.elapsed();
-        let t=Instant::now();
-        encoder.write(&quantized,frames)?;
+        encoder.finish()?;
         encoder_time+=t.elapsed();
-        encode_progress.advance(frames as u64);
-        Ok(())
+        Ok((hash,processed,encoded_count,producer_time,prepare_time,send_wait,receive_wait,encoder_time))
     })?;
-    if processed!=count{return Err(fail("Input sample count changed"))}
-    let t=Instant::now();
-    encoder.finish()?;
-    encoder_time+=t.elapsed();
-    let total_time=started.elapsed();
+    if processed!=count||encoded_count!=count{return Err(fail("Input or encoded sample count changed"))}
     encode_progress.finish();
-    eprintln!("Encoding timing: input/decode/other {:.2}s | quantize+hash {:.2}s | encoder (including waits) {:.2}s",
-        total_time.saturating_sub(prepare_time+encoder_time).as_secs_f64(),
-        prepare_time.as_secs_f64(),encoder_time.as_secs_f64());
-    let expected_hash=expected_hash.finalize();
+    eprintln!("Encoding wall time: {:.2}s",started.elapsed().as_secs_f64());
+    eprintln!("Producer: decode/other {:.2}s | quantize+hash {:.2}s | queue wait {:.2}s",
+        producer_time.saturating_sub(prepare_time+send_wait).as_secs_f64(),prepare_time.as_secs_f64(),send_wait.as_secs_f64());
+    eprintln!("Consumer: waiting for PCM {:.2}s | FLAC encoder (including worker waits) {:.2}s",
+        receive_wait.as_secs_f64(),encoder_time.as_secs_f64());
     merge_metadata(&encoded,&final_path,&h,gain,bits)?;
     let mut verify_progress=Progress::new("[4/4] Verifying output", "S", Some(count/h.channels as u64));
     let mut actual_hash=blake3::Hasher::new();
@@ -426,7 +487,7 @@ mod tests{
         let encoded=temp.0.join("fixture.flac");
         let input=temp.0.join("input.flac");
         let output=temp.0.join("output.flac");
-        let pcm:Vec<i32>=(0..100_000).map(|i|((i*7919%24576)-12288)&!15).collect();
+        let pcm:Vec<i32>=(0..2_200_000).map(|i|((i*7919%24576)-12288)&!15).collect();
         let mut e=Encoder::new(&encoded,40000,1,pcm.len() as u64,1).unwrap();
         e.write(&pcm,pcm.len() as u32).unwrap();
         e.finish().unwrap();
@@ -436,7 +497,7 @@ mod tests{
         let vendor=b"RF fixture";
         tags.extend_from_slice(&(vendor.len() as u32).to_le_bytes());
         tags.extend_from_slice(vendor);
-        let values=["RF_SAMPLE_RATE_KHZ=40000","RF_SAMPLE_RATE=40000000","RF_TOTAL_SAMPLES=100000","DURATION_SECONDS=0.002500"];
+        let values=["RF_SAMPLE_RATE_KHZ=40000","RF_SAMPLE_RATE=40000000","RF_TOTAL_SAMPLES=2200000","DURATION_SECONDS=0.055000"];
         tags.extend_from_slice(&(values.len() as u32).to_le_bytes());
         for v in values {tags.extend_from_slice(&(v.len() as u32).to_le_bytes());tags.extend_from_slice(v.as_bytes());}
         let mut reader=BufReader::new(File::open(&encoded).unwrap());
@@ -454,11 +515,11 @@ mod tests{
         run_args(args.clone().into_iter()).unwrap();
         assert_eq!(fs::read(&input).unwrap(),original);
         let result=header(&output).unwrap();
-        assert_eq!((result.rate,result.channels,result.bits,result.samples),(40000,1,16,100000));
+        assert_eq!((result.rate,result.channels,result.bits,result.samples),(40000,1,16,2200000));
         let tags=&result.metadata.iter().find(|b|b.0==4).unwrap().1;
         for v in values {assert!(tags.windows(v.len()).any(|x|x==v.as_bytes()));}
         let mut decoded=Vec::new();
-        assert_eq!(decode(&output,1,|p,_|{decoded.extend_from_slice(p);Ok(())}).unwrap(),100000);
+        assert_eq!(decode(&output,1,|p,_|{decoded.extend_from_slice(p);Ok(())}).unwrap(),2200000);
         let min=*pcm.iter().min().unwrap() as f64;
         let max=*pcm.iter().max().unwrap() as f64;
         let gain=0.95*(31744.0/max).min(-32768.0/min);
