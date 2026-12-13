@@ -1,0 +1,4 @@
+# Applied before project() by cmake-rs.
+set(CMAKE_POLICY_DEFAULT_CMP0091 NEW CACHE STRING "" FORCE)
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded" CACHE STRING "" FORCE)
+set(CMAKE_PROJECT_INCLUDE "${CMAKE_CURRENT_LIST_DIR}/static-crt-project.cmake" CACHE FILEPATH "" FORCE)

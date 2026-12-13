@@ -13,3 +13,13 @@ Two passes: scan full-file peaks, then apply one constant gain and round to the 
 FLAC encoding uses level 8 with verification. Input and final output are decoded and checked for FLAC errors, MD5 (where present), sample count and output quantization.
 
 Build from source: Rust, Cargo, CMake and a C compiler are needed **only for compilation**. Run `cargo test` and `cargo build --release`. Windows and Debian binaries are available through Actions artifacts after successful CI.
+
+### Building on Windows (MSVC)
+
+```powershell
+$env:CMAKE_TOOLCHAIN_FILE = (Resolve-Path cmake/static-crt.cmake).Path
+cargo test --release --target x86_64-pc-windows-msvc
+cargo build --release --target x86_64-pc-windows-msvc
+```
+
+The toolchain aligns libFLAC's C runtime with Rust's static CRT. CI rejects external codec and Visual C++ redistributable DLL imports before publishing.

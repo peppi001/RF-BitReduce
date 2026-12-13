@@ -31,19 +31,34 @@ jobs:
   windows:
     runs-on: windows-latest
     env:
-      RUSTFLAGS: "-C target-feature=+crt-static"
       CMAKE_POLICY_VERSION_MINIMUM: "3.5"
     steps:
       - uses: actions/checkout@v4
       - name: Build and test
         shell: pwsh
         run: |
-          cargo test --target x86_64-pc-windows-msvc
+          $env:CMAKE_TOOLCHAIN_FILE = (Resolve-Path cmake/static-crt.cmake).Path
+          cargo test --release --target x86_64-pc-windows-msvc
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo build --release --target x86_64-pc-windows-msvc
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & target/x86_64-pc-windows-msvc/release/rf-bitreduce.exe --help
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify executable imports
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $dumpbin = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -find 'VC\Tools\MSVC\**\bin\Hostx64\x64\dumpbin.exe' | Select-Object -First 1
+          if (-not $dumpbin) { throw 'MSVC dumpbin was not found' }
+          $imports = & $dumpbin /DEPENDENTS target/x86_64-pc-windows-msvc/release/rf-bitreduce.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $imports | Write-Output
+          if ($imports -match '(?i)^\s*(?:libflac|flac|libogg|ogg|vcruntime\d*[^.]*|msvcp\d*[^.]*|msvcr\d*[^.]*|ucrtbased|ucrtbase|api-ms-win-crt-[^.]*|libgcc[^.]*|libwinpthread[^.]*|libstdc\+\+[^.]*)\.dll\s*
+          path: |
+            target/x86_64-pc-windows-msvc/release/rf-bitreduce.exe
+            README.md
+            THIRD_PARTY_NOTICES.md
+) { throw 'Unexpected codec or redistributable runtime DLL import' }
       - uses: actions/upload-artifact@v4
         with:
           name: RF-BitReduce-windows-x86_64
