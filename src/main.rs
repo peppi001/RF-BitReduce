@@ -103,6 +103,7 @@ fn header(path:&Path)->Result<Header>{
     Ok(Header{rate:(s>>44) as u32,channels:((s>>41)&7) as u32+1,bits:((s>>36)&31) as u32+1,samples:s&0xfffffffff,metadata:blocks})
 }
 use libflac_sys as flac;
+mod benchmark;
 
 fn path_cstr(path: &Path) -> Result<CString> {
     #[cfg(unix)]
@@ -173,17 +174,27 @@ unsafe extern "C" fn decoder_error<F>(
     ctx.error = Some(format!("FLAC decoder error: {status:?}"));
 }
 fn decode<F: FnMut(&[i32], u32) -> Result<()>>(input: &Path, channels:u32, callback:F) -> Result<u64> {
+    decode_with_limit(input,channels,None,callback)
+}
+fn decode_with_limit<F: FnMut(&[i32], u32) -> Result<()>>(input: &Path, channels:u32, limit:Option<u64>, callback:F) -> Result<u64> {
     let name = path_cstr(input)?;
     let mut ctx = DecodeContext { callback, count:0, error:None, channels, interleaved:Vec::new() };
     unsafe {
         let decoder=Decoder(flac::FLAC__stream_decoder_new());
         if decoder.0.is_null() { return Err(fail("Could not allocate FLAC decoder")); }
-        if flac::FLAC__stream_decoder_set_md5_checking(decoder.0, 1)==0 {
+        if flac::FLAC__stream_decoder_set_md5_checking(decoder.0, if limit.is_some(){0}else{1})==0 {
             return Err(fail("Could not enable FLAC MD5 checking"));
         }
         let status=flac::FLAC__stream_decoder_init_file(decoder.0,name.as_ptr(),Some(decoder_write::<F>),None,Some(decoder_error::<F>),(&mut ctx as *mut DecodeContext<F>).cast());
         if status != flac::FLAC__STREAM_DECODER_INIT_STATUS_OK { return Err(fail(&format!("FLAC decoder initialization failed: {status:?}"))); }
-        let ok=flac::FLAC__stream_decoder_process_until_end_of_stream(decoder.0);
+        let ok=if let Some(limit)=limit {
+            let mut ok=1;
+            while ctx.count/(channels as u64)<limit && flac::FLAC__stream_decoder_get_state(decoder.0)!=flac::FLAC__STREAM_DECODER_END_OF_STREAM {
+                ok=flac::FLAC__stream_decoder_process_single(decoder.0);
+                if ok==0 || ctx.error.is_some(){break}
+            }
+            ok
+        }else{flac::FLAC__stream_decoder_process_until_end_of_stream(decoder.0)};
         let md5=flac::FLAC__stream_decoder_finish(decoder.0);
         if let Some(error)=ctx.error {return Err(fail(&error));}
         if ok==0 || md5==0 {return Err(fail("FLAC decoding or MD5 verification failed"));}
@@ -195,8 +206,7 @@ impl Drop for Encoder {
     fn drop(&mut self) { if !self.0.is_null() { unsafe { flac::FLAC__stream_encoder_delete(self.0); } } }
 }
 impl Encoder {
-    fn new(path:&Path, rate:u32, channels:u32, frames:u64, threads:u32)->Result<Self> {
-        let name=path_cstr(path)?;
+    fn configured(rate:u32, channels:u32, frames:u64, threads:u32)->Result<Self> {
         unsafe {
             let e=Self(flac::FLAC__stream_encoder_new());
             if e.0.is_null(){return Err(fail("Could not allocate FLAC encoder"))}
@@ -221,6 +231,13 @@ impl Encoder {
             if flac::FLAC__stream_encoder_set_streamable_subset(e.0,0)==0 {
                 return Err(fail("Could not configure FLAC subset"));
             }
+            Ok(e)
+        }
+    }
+    fn new(path:&Path, rate:u32, channels:u32, frames:u64, threads:u32)->Result<Self> {
+        let name=path_cstr(path)?;
+        let e=Self::configured(rate,channels,frames,threads)?;
+        unsafe {
             let status=flac::FLAC__stream_encoder_init_file(e.0,name.as_ptr(),None,std::ptr::null_mut());
             if status!=flac::FLAC__STREAM_ENCODER_INIT_STATUS_OK{return Err(fail(&format!("FLAC encoder initialization failed: {status:?}")))}
             Ok(e)
@@ -321,7 +338,11 @@ fn auto_threads()->u32 {
     std::thread::available_parallelism().map(|n|n.get().min(64) as u32).unwrap_or(1)
 }
 fn run_args(mut args:impl Iterator<Item=std::ffi::OsString>)->Result<()>{
-    let input=match args.next(){Some(a) if a!="--help" && a!="-h"=>PathBuf::from(a),_=>{println!("Usage: rf-bitreduce INPUT.flac OUTPUT.flac [--bits 6] [--headroom 0.95] [--threads auto|1..64]");return Ok(())}};
+    let input=match args.next(){
+        Some(a) if a=="--benchmark" || a=="benchmark"=>return benchmark::run(args),
+        Some(a) if a!="--help" && a!="-h"=>PathBuf::from(a),
+        _=>{println!("Usage: rf-bitreduce INPUT.flac OUTPUT.flac [--bits 6] [--headroom 0.95] [--threads auto|1..64]\n       rf-bitreduce --benchmark INPUT.flac [--samples 100000000] [--runs 3] [--threads 1,2,4,8,10,16,20] [--bits 6] [--headroom 0.95]");return Ok(())}
+    };
     let output=PathBuf::from(args.next().ok_or_else(||fail("Missing output path"))?);
     let mut bits=6u32;let mut headroom=0.95f64;
     let mut threads=auto_threads();

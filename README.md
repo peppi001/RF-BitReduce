@@ -48,3 +48,12 @@ libFLAC's synchronous verify mode is disabled: it decodes each compressed frame 
 ### Buffered parallel pipeline (0.1.7)
 
 Inspired by the MISRC-GUI recorder: a dedicated producer decodes RF and applies the quantization LUT and PCM hash, while the consumer feeds the multithreaded FLAC encoder in batches of 1,048,576 frames. A bounded eight-batch queue permits overlap without unbounded memory use (32 MiB queued for mono, plus working buffers). Mono uses the planar FLAC API. The existing libFLAC file API already buffers disk output by 10 MiB on Windows. The compression level, default thread policy, quantization and final independent BLAKE3 validation are unchanged. Stage 2 now reports producer and consumer timings, including queue backpressure and waiting for PCM; these timings overlap and should not be summed as elapsed time.
+
+### RAM-to-RAM encoder benchmark (0.1.8)
+
+```sh
+rf-bitreduce --benchmark input.flac
+rf-bitreduce --benchmark input.flac --samples 100000000 --runs 3 --threads 1,2,4,8,10,16,20
+```
+
+Loads and quantizes a representative prefix once (100 million frames per channel by default; about 381 MiB PCM for mono, plus the reserved FLAC buffer). The excerpt's peak-derived gain is used for all runs. The input file is unchanged, and no output files are written. A partial input read checks decoded frames but does not validate the whole source's MD5. The benchmark times only the same level-8 native libFLAC encoding path from RAM to RAM, including worker drain and finalization. Every encoded result is independently decoded in memory and compared sample-for-sample, with FLAC MD5 and STREAMINFO checks, outside the timed interval. CPU time is the native OS process CPU time (all threads), divided by wall time for average logical cores and by available CPU count for utilization. It is not a count of individual active threads. The default thread sweep includes 1,2,4,8,10,16,20 on a 20-logical-CPU system. Every configuration runs three times by default; the median wall-time run and fastest configuration are printed. Explicit thread lists always include a one-thread baseline. Use a longer capture or increase --samples if runs are too short. Input PCM is capped at 2 GiB. Normal conversion is unchanged.
