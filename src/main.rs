@@ -487,7 +487,7 @@ mod tests{
         let encoded=temp.0.join("fixture.flac");
         let input=temp.0.join("input.flac");
         let output=temp.0.join("output.flac");
-        let pcm:Vec<i32>=(0..2_200_000).map(|i|((i*7919%24576)-12288)&!15).collect();
+        let pcm:Vec<i32>=(0..2_200_000).map(|i|((((i as i64)*7919%24576) as i32)-12288)&!15).collect();
         let mut e=Encoder::new(&encoded,40000,1,pcm.len() as u64,1).unwrap();
         e.write(&pcm,pcm.len() as u32).unwrap();
         e.finish().unwrap();
