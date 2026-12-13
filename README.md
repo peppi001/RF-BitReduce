@@ -89,3 +89,11 @@ Native FLAC STREAMINFO stores only 36 bits of total samples (about 28m 38s at 40
 ### Scaled RF STREAMINFO sample counts (0.1.17)
 
 Some RF captures store floor(actual_samples / 1000) in STREAMINFO, in addition to scaling the sample rate. Recognize this only when the last decoded frame confirms the exact integer scaling and RF-rate metadata confirms the 1000x rate ratio (or the full RF_TOTAL_SAMPLES tag independently matches). Unrelated inconsistent lengths are still rejected. The output uses the actual sample count in STREAMINFO when it fits, zero otherwise; incorrect RF_TOTAL_SAMPLES tags are corrected while other metadata is retained. The source is not modified. The new regression fixture has a genuine encoded FLAC stream with a scaled STREAMINFO count and RF tags, and exercises the complete parallel conversion, verification and unchanged source checks.
+
+### Concise console output (0.1.18)
+
+Conversion shows RF rate/duration, four progress stages with ETA and video time, verification success, output size/savings, and total conversion time by default. Use the standalone flag `--verbose` (aliases `-v`, `--debug`) after the input/output paths to show thread counts, recovered length details, peak/gain, compression diagnostics, timing breakdowns and the full BLAKE3 hash. Warnings and errors remain visible in both modes. The explicit benchmark command retains its detailed report. No change to encoding, quantization or integrity checks.
+
+```sh
+rf-bitreduce input.flac output.flac --bits 8 --verbose
+```

@@ -83,7 +83,7 @@ fn resolve(raw:u64,tag:Option<u64>,tail:u64,scaled_rate:bool)->Result<u64>{
     }
     Ok(raw)
 }
-pub(super) fn resolved_header(path:&Path)->Result<Header>{
+pub(super) fn resolved_header(path:&Path,verbose:bool)->Result<Header>{
     let mut h=header(path)?;
     let raw=h.samples;
     let tag=tagged_count(&h);
@@ -91,7 +91,7 @@ pub(super) fn resolved_header(path:&Path)->Result<Header>{
     let scaled_rate=tagged_rf_rate(&h).is_some_and(|rate|
         (rate-f64::from(h.rate)*1000.0).abs()<0.5);
     h.samples=resolve(raw,tag,tail,scaled_rate)?;
-    if h.samples!=raw{
+    if verbose&&h.samples!=raw{
         eprintln!("FLAC length recovered: STREAMINFO {raw}; actual sample count {} ({})",
             h.samples,if tail==0{"RF_TOTAL_SAMPLES hint; full decode required"}
             else if scaled_count(raw,h.samples,tag,scaled_rate){"scaled RF STREAMINFO; confirmed by last frame"}
@@ -199,7 +199,7 @@ mod tests{
         drop(writer);
         let original=fs::read(&input).unwrap();
         assert_eq!(header(&input).unwrap().samples,1200);
-        let h=resolved_header(&input).unwrap();
+        let h=resolved_header(&input,false).unwrap();
         assert_eq!(h.samples,frames);
         assert_eq!(parallel::worker_count(&h,4),4);
         let mut decoded=Vec::new();
@@ -230,7 +230,7 @@ mod tests{
         bytes[22..26].fill(0);
         fs::write(&input,&bytes).unwrap();
         assert_eq!(header(&input).unwrap().samples,0);
-        let h=resolved_header(&input).unwrap();
+        let h=resolved_header(&input,false).unwrap();
         assert_eq!(h.samples,frames);
         assert_eq!(parallel::worker_count(&h,4),4);
         let mut decoded=Vec::new();
