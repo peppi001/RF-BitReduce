@@ -1,11 +1,12 @@
 [package]
 name = "rf-bitreduce"
-version = "0.1.12"
+version = "0.1.13"
 edition = "2021"
 
 [dependencies]
 md-5 = "=0.10.6"
-blake3 = { version = "=1.8.2", features = ["pure"] }
+blake3 = { version = "=1.8.2", features = ["rayon"] }
+rayon-core = "=1.12.1"
 libflac-sys = { version = "=0.3.4", default-features = false, features = [] }
 
 [target.'cfg(target_os = "linux")'.dependencies]

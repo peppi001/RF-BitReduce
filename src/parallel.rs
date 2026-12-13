@@ -198,11 +198,10 @@ unsafe extern "C" fn range_error(
     (*user.cast::<RangeContext<'_>>()).error = Some(format!("FLAC range decoder error: {status:?}"));
 }
 
-fn decode_range(path: &Path, h: &Header, start: u64, end: u64, mode: RangeMode<'_>) -> Result<RangeData> {
+fn decode_range(path: Source<'_>, h: &Header, start: u64, end: u64, mode: RangeMode<'_>) -> Result<RangeData> {
     decode_range_progress(path,h,start,end,mode,None)
 }
-fn decode_range_progress<'a>(path:&Path,h:&Header,start:u64,end:u64,mode:RangeMode<'a>,progress:Option<&'a AtomicU64>)->Result<RangeData>{
-    let name = path_cstr(path)?;
+fn decode_range_progress<'a>(path:Source<'_>,h:&Header,start:u64,end:u64,mode:RangeMode<'a>,progress:Option<&'a AtomicU64>)->Result<RangeData>{
     let expected = usize::try_from((end-start).checked_mul(h.channels as u64).ok_or_else(||fail("Range size overflow"))?)?;
     let mut data=RangeData{pcm:Vec::new(),packed:Vec::new(),min:0,max:0};
     match mode {
@@ -216,6 +215,7 @@ fn decode_range_progress<'a>(path:&Path,h:&Header,start:u64,end:u64,mode:RangeMo
     let mut context = RangeContext {
         rate:h.rate, channels:h.channels, next:start, end, last:end==h.samples, data, mode, progress, pending:0, error:None,
     };
+    let mut cursor=cache::Cursor::new();
     unsafe {
         let decoder=Decoder(flac::FLAC__stream_decoder_new());
         if decoder.0.is_null() { return Err(fail("Could not allocate parallel decoder")); }
@@ -224,9 +224,8 @@ fn decode_range_progress<'a>(path:&Path,h:&Header,start:u64,end:u64,mode:RangeMo
         if flac::FLAC__stream_decoder_set_md5_checking(decoder.0,0)==0 {
             return Err(fail("Could not configure range decoder"));
         }
-        let status=flac::FLAC__stream_decoder_init_file(
-            decoder.0,name.as_ptr(),Some(write_range),None,Some(range_error),
-            (&mut context as *mut RangeContext<'_>).cast());
+        let status=cursor.init(path,decoder.0,Some(write_range),Some(range_error),
+            (&mut context as *mut RangeContext<'_>).cast())?;
         if status!=flac::FLAC__STREAM_DECODER_INIT_STATUS_OK {
             return Err(fail(&format!("Range decoder initialization failed: {status:?}")));
         }
@@ -265,7 +264,7 @@ fn decode_range_progress<'a>(path:&Path,h:&Header,start:u64,end:u64,mode:RangeMo
 // hold one completed range or decode the next one; zero-capacity handoffs
 // bound memory and eliminate the barrier between waves. Consume in order.
 fn ordered_ranges<F:FnMut(RangeData,u64)->Result<()>>(
-    path:&Path,h:&Header,workers:u32,chunk:u64,mode:RangeMode<'_>,mut consume:F,
+    path:Source<'_>,h:&Header,workers:u32,chunk:u64,mode:RangeMode<'_>,mut consume:F,
 )->Result<()> {
     let ranges=1+(h.samples-1)/chunk;
     std::thread::scope(|scope|->Result<()>{
@@ -313,7 +312,7 @@ fn update_md5(md5:&mut Md5,packed:&[i16]) {
 // Apply the LUT or validate quantization on the same worker that decodes
 // the range. Return owned PCM to avoid copying it into another batch.
 pub(super) fn decode_prepared<F:FnMut(Vec<i32>,u32)->Result<()>>(
-    path:&Path,h:&Header,requested:u32,table:Option<&[i32]>,mask:Option<i32>,mut callback:F,
+    path:Source<'_>,h:&Header,requested:u32,table:Option<&[i32]>,mask:Option<i32>,mut callback:F,
 )->Result<u64>{
     if table.is_some_and(|t|t.len()!=65536){return Err(fail("Invalid quantization table"))}
     let workers=worker_count(h,requested);
@@ -322,7 +321,7 @@ pub(super) fn decode_prepared<F:FnMut(Vec<i32>,u32)->Result<()>>(
         // Native sequential decoder retains full STREAMINFO MD5 verification.
         let batch_size=1_048_576*channels;
         let mut batch=Vec::with_capacity(batch_size);
-        let count=decode(path,h.channels,|pcm,_|{
+        let count=decode_source(path,h.channels,None,|pcm,_|{
             if let Some(mask)=mask {
                 if pcm.iter().any(|&x|x&mask!=0){return Err(fail("Invalid output quantization"))}
             }
@@ -361,7 +360,7 @@ pub(super) fn decode_prepared<F:FnMut(Vec<i32>,u32)->Result<()>>(
 
 #[cfg(test)]
 fn decode_ordered<F:FnMut(&[i32],u32)->Result<()>>(
-    path:&Path,h:&Header,requested:u32,mut callback:F,
+    path:Source<'_>,h:&Header,requested:u32,mut callback:F,
 )->Result<u64>{
     decode_prepared(path,h,requested,None,None,|pcm,frames|callback(&pcm,frames))
 }
@@ -388,7 +387,7 @@ pub(super) fn peak_workers(h:&Header,requested:u32)->u32 {
 // contiguous range, with a single initial seek. No PCM range allocation,
 // no ordered handoff and no per-chunk reopen. Progress is independent of
 // the order workers finish; it represents total processed video duration.
-fn scan_contiguous<F:FnMut(u64)>(path:&Path,h:&Header,workers:u32,mut progress:F)->Result<(u64,i16,i16)>{
+fn scan_contiguous<F:FnMut(u64)>(path:Source<'_>,h:&Header,workers:u32,mut progress:F)->Result<(u64,i16,i16)>{
     let processed=AtomicU64::new(0);
     std::thread::scope(|scope|->Result<_>{
         let (tx,rx)=std::sync::mpsc::channel::<std::result::Result<(i16,i16),String>>();
@@ -429,13 +428,13 @@ fn scan_contiguous<F:FnMut(u64)>(path:&Path,h:&Header,workers:u32,mut progress:F
 }
 
 pub(super) fn scan_peaks<F:FnMut(u64)>(
-    path:&Path,h:&Header,requested:u32,verify_md5:bool,mut progress:F,
+    path:Source<'_>,h:&Header,requested:u32,verify_md5:bool,mut progress:F,
 )->Result<(u64,i16,i16)> {
     let workers=peak_workers(h,requested);
     let mut lo=0i16;
     let mut hi=0i16;
     if workers==1 {
-        let count=decode(path,h.channels,|pcm,frames|{
+        let count=decode_source(path,h.channels,None,|pcm,frames|{
             let (a,b)=peak_pair(pcm);lo=lo.min(a as i16);hi=hi.max(b as i16);
             progress(frames as u64);
             Ok(())
@@ -486,26 +485,35 @@ mod tests {
         let h=header(&path).unwrap();
         assert_eq!(worker_count(&h,4),4);
         let mut got=Vec::new();
-        assert_eq!(decode_ordered(&path,&h,4,|p,_|{got.extend_from_slice(p);Ok(())}).unwrap(),frames*2);
+        assert_eq!(decode_ordered(Source::File(&path),&h,4,|p,_|{got.extend_from_slice(p);Ok(())}).unwrap(),frames*2);
         assert_eq!(got,pcm);
         let expected=(frames*2,*pcm.iter().min().unwrap() as i16,*pcm.iter().max().unwrap() as i16);
-        assert_eq!(scan_peaks(&path,&h,4,true,|_|{}).unwrap(),expected);
-        assert_eq!(scan_peaks(&path,&h,1,true,|_|{}).unwrap(),expected);
+        assert_eq!(scan_peaks(Source::File(&path),&h,4,true,|_|{}).unwrap(),expected);
+        assert_eq!(scan_peaks(Source::File(&path),&h,1,true,|_|{}).unwrap(),expected);
         for threads in [2,3,4,7,16]{
             let mut progress=0;
-            assert_eq!(scan_peaks(&path,&h,threads,false,|n|progress+=n).unwrap(),expected);
+            assert_eq!(scan_peaks(Source::File(&path),&h,threads,false,|n|progress+=n).unwrap(),expected);
             assert_eq!(progress,frames);
         }
         let table=quantization_table(1.7,6);
         let mut transformed=Vec::new();
-        decode_prepared(&path,&h,4,Some(&table),None,|p,_|{transformed.extend(p);Ok(())}).unwrap();
+        decode_prepared(Source::File(&path),&h,4,Some(&table),None,|p,_|{transformed.extend(p);Ok(())}).unwrap();
         assert_eq!(transformed,pcm.iter().map(|&x|table[x as u16 as usize]).collect::<Vec<_>>());
-        assert!(decode_prepared(&path,&h,4,None,Some(1023),|_,_|Ok(())).is_err());
+        assert!(decode_prepared(Source::File(&path),&h,4,None,Some(1023),|_,_|Ok(())).is_err());
+        // Exercise real in-memory FLAC seeking and sequential fallback.
+        let compressed=fs::read(&path).unwrap();
+        let ram=Source::Ram(&compressed);
+        for threads in [1,4]{
+            let mut cached=Vec::new();
+            assert_eq!(decode_prepared(ram,&h,threads,None,None,|p,_|{cached.extend(p);Ok(())}).unwrap(),frames*2);
+            assert_eq!(cached,pcm);
+            assert_eq!(scan_peaks(ram,&h,threads,false,|_|{}).unwrap(),expected);
+        }
         let mut bad=h;
         bad.metadata[0].1[18]^=1;
-        assert!(decode_ordered(&path,&bad,4,|_,_|Ok(())).is_err());
-        assert!(scan_peaks(&path,&bad,4,true,|_|{}).is_err());
-        assert!(scan_peaks(&path,&bad,4,false,|_|{}).is_ok());
-        assert!(decode_prepared(&path,&bad,4,Some(&table),None,|_,_|Ok(())).is_err());
+        assert!(decode_ordered(Source::File(&path),&bad,4,|_,_|Ok(())).is_err());
+        assert!(scan_peaks(Source::File(&path),&bad,4,true,|_|{}).is_err());
+        assert!(scan_peaks(Source::File(&path),&bad,4,false,|_|{}).is_ok());
+        assert!(decode_prepared(Source::File(&path),&bad,4,Some(&table),None,|_,_|Ok(())).is_err());
     }
 }
